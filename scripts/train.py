@@ -6,6 +6,8 @@ import yaml
 import torch
 from torch.utils.data import DataLoader, RandomSampler, Subset
 
+from motion_retargeting.methods.dmp.config import DMPModelConfig
+from motion_retargeting.methods.dmp.method import DMPMethod
 from motion_retargeting.methods.pan.config import DomainSpec as PANDomainSpec, PANConfig, PANModelConfig
 from motion_retargeting.methods.pan.data import build_pan_splits
 from motion_retargeting.methods.pan.method import PANMethod
@@ -18,6 +20,8 @@ from motion_retargeting.training.utils import ZippedLoaders
 
 
 METHODS = {
+    # DMP trains on SAN's data view, domain spec and objective parameters.
+    "dmp": (SANDomainSpec, DMPModelConfig, SANConfig, DMPMethod, build_san_splits),
     "pan": (PANDomainSpec, PANModelConfig, PANConfig, PANMethod, build_pan_splits),
     "san": (SANDomainSpec, SANModelConfig, SANConfig, SANMethod, build_san_splits),
 }
