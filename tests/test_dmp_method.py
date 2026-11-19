@@ -302,16 +302,81 @@ class TestTraining:
             losses["group_a_to_group_b/latent_consistency"], 5.0 * F.l1_loss(route.fake_latent, source.latent),
         )
 
-    def test_a_non_finite_objective_stops_before_any_optimizer_steps(self):
+    def test_end_effector_term(self):
+        torch.manual_seed(0)
+        method = make_method(end_effector_lambda=7.0)
+        batch = make_batch(method.domain_specs)
+        state = method.forward_state(batch)
+        losses = method.compute_generator_losses(state)
+
+        # The leaves in chain order: on both skeletons the feet, the head and the hands.
+        ends = {"group_a": [10, 11, 15, 20, 21], "group_b": [4, 8, 15, 19, 23]}
+        assert method.end_effectors == ends
+
+        def velocity(domain, motion, bank_ids):
+            """ World end-effector displacement per frame, over the longest bone path from the root to one. """
+            spec = method.domain_specs[domain]
+            lengths = torch.linalg.vector_norm(spec.offsets[bank_ids], dim=-1)
+            paths = []
+            for joint in ends[domain]:
+                path = []
+                while joint != 0:
+                    path.append(joint)
+                    joint = spec.parents[joint].item()
+                paths.append(lengths[:, path].sum(dim=1))
+            height = torch.stack(paths).amax(dim=0)
+
+            world = method.world_positions(domain, motion, bank_ids)[:, :, ends[domain]]
+            return (world[:, 1:] - world[:, :-1]) / height[:, None, None, None]
+
+        source, route = state.sources["group_a"], state.routes[("group_a", "group_b")]
+        expected = 7.0 * F.mse_loss(
+            velocity("group_b", route.fake, route.target_ids), velocity("group_a", source.motion, source.bank_ids),
+        )
+        assert expected > 0
+        assert torch.isclose(losses["group_a_to_group_b/end_effector"], expected, rtol=1e-4)
+
+        # Identical motions: a retarget that is its source's own motion on its source's own banks.
+        same = state.routes[("group_a", "group_a")]
+        same.target_ids, same.fake_positions = source.bank_ids, source.positions
+        assert method.compute_generator_losses(state)["group_a_to_group_a/end_effector"] == 0
+
+        # Every route's term is in the objective the generator steps on.
+        metrics = method.train_step(batch)
+        terms = {
+            name: value for name, value in metrics.items()
+            if not name.startswith("total/") and not name.endswith("/discriminator")
+        }
+        assert all(f"{origin}_to_{destination}/end_effector" in terms for origin in ends for destination in ends)
+        assert metrics["total/generator"] == pytest.approx(sum(terms.values()), rel=1e-4)
+
+    def test_a_non_finite_update_is_skipped_with_a_warning(self):
+        torch.manual_seed(0)
         method = make_method()
+        method.train_step(make_batch(method.domain_specs))  # Leaves its gradients behind.
+
         batch = make_batch(method.domain_specs)
         batch["group_a"]["motion"][0, 0, 0, 0] = float("nan")
 
         before = {name: parameter.clone() for name, parameter in method.model.named_parameters()}
-        with pytest.raises(RuntimeError, match="Non-finite"):
+        with pytest.warns(UserWarning, match="Non-finite loss terms") as caught:
             method.train_step(batch)
+
+        # One warning per skipped update, naming its terms.
+        generator, discriminator = [str(w.message) for w in caught if "Non-finite loss terms" in str(w.message)]
+        assert "total/generator step skipped" in generator and "group_a/reconstruction" in generator
+        assert "total/discriminator step skipped" in discriminator and "group_a/discriminator" in discriminator
+
         for name, parameter in method.model.named_parameters():
             assert torch.equal(parameter, before[name])
+            assert parameter.grad is None or not parameter.grad.any()
+
+        # Training continues with the next batch.
+        metrics = method.train_step(make_batch(method.domain_specs))
+        assert all(value == value for value in metrics.values())
+        changed = {name for name, parameter in method.model.named_parameters() if not torch.equal(parameter, before[name])}
+        for network in NETWORKS:
+            assert any(name.startswith(f"{network}.") for name in changed)
 
     @pytest.mark.parametrize("parents", [(AMASS_PARENTS,), (AMASS_PARENTS, CMU_PARENTS, CMU_PARENTS)], ids=["one", "three"])
     def test_any_number_of_domains_trains_on_the_same_model(self, parents):

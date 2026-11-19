@@ -49,6 +49,8 @@ class DMPConfig:
     reconstruction_lambda: float = 1.0
     position_lambda: float = 100.0
     latent_consistency_lambda: float = 1.0
+    # On per-frame end-effector displacements over the skeleton height, which are small
+    end_effector_lambda: float = 2000.0
     adversarial_lambda: float = 1.0
 
 

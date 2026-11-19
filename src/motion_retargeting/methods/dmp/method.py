@@ -4,6 +4,7 @@ DMP (dynamic message passing) as a retargeting method.
 
 from __future__ import annotations
 
+import warnings
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Dict, Tuple
@@ -16,7 +17,7 @@ from motion_retargeting.methods.base import RetargetingMethod
 
 from .config import DMPConfig, DMPModelConfig, DomainSpec
 from .graph import skeleton_graph
-from .kinematics import root_relative, world_positions
+from .kinematics import end_effectors, root_relative, skeleton_height, world_positions
 from .model import DMPModel
 
 
@@ -75,6 +76,11 @@ class DMPMethod(RetargetingMethod):
         self.domain_specs = {name: spec.to(self.device) for name, spec in domain_specs.items()}
         # The condition the discriminator judges each domain's motion under.
         self.domain_ids = {name: index for index, name in enumerate(domain_specs)}
+        # Each domain's end effectors, and the skeleton height of each of its banks, [K].
+        self.end_effectors = {name: end_effectors(spec.parents.tolist()) for name, spec in domain_specs.items()}
+        self.heights = {
+            name: skeleton_height(spec.offsets, spec.parents.tolist()) for name, spec in self.domain_specs.items()
+        }
 
         # One latent space: a latent row means the same chain on every skeleton.
         primitives = {name: skeleton_graph(spec.parents.tolist()).primitive for name, spec in domain_specs.items()}
@@ -106,7 +112,7 @@ class DMPMethod(RetargetingMethod):
           - generator (encoders + decoder) update, with discriminator parameters frozen; its adversarial
             gradient still flows through them
           - discriminator update, on the fakes of that same forward
-        Raises before an optimizer steps on an objective that is not finite.
+        An update whose objective is not finite is skipped with a warning: its optimizer does not step.
         Returns scalar metrics for logging, keyed "<domain or route>/<term>" (plus "total/...").
         """
         state = self.forward_state(batch)
@@ -129,15 +135,20 @@ class DMPMethod(RetargetingMethod):
         losses: Dict[str, torch.Tensor],
         total_name: str,
     ) -> Dict[str, float]:
-        """ One optimizer step on the sum of the loss terms. Returns the scalar metrics (terms + total). """
-        bad = [name for name, loss in losses.items() if not torch.isfinite(loss)]
-        if bad:
-            raise RuntimeError(f"Non-finite loss terms, no optimizer stepped on them: {bad}")
-
+        """
+        One optimizer step on the sum of the loss terms. With a term that is not finite the step is skipped:
+        the gradients are zeroed, no parameter changes and a warning names the terms.
+        Returns the scalar metrics (terms + total), of a skipped step too.
+        """
         total = sum(losses.values())
         optimizer.zero_grad()
-        total.backward()
-        optimizer.step()
+
+        bad = [name for name, loss in losses.items() if not torch.isfinite(loss)]
+        if bad:
+            warnings.warn(f"Non-finite loss terms, {total_name} step skipped: {bad}", stacklevel=2)
+        else:
+            total.backward()
+            optimizer.step()
 
         return {**{name: loss.item() for name, loss in losses.items()}, total_name: total.item()}
 
@@ -233,6 +244,15 @@ class DMPMethod(RetargetingMethod):
         """
         return root_relative(self.world_positions(domain, motion, bank_ids))
 
+    def end_effector_velocity(self, domain: str, positions: torch.Tensor, bank_ids: torch.Tensor) -> torch.Tensor:
+        """
+        Positions [B, T, J, 3] (see `positions`) -> every end effector's world displacement between frames,
+        over the skeleton height of each sample's bank: [B, T - 1, E, 3].
+        """
+        # World: the root's position plus the root-relative one.
+        ends = positions[:, :, :1] + positions[:, :, self.end_effectors[domain]]
+        return (ends[:, 1:] - ends[:, :-1]) / self.heights[domain][bank_ids][:, None, None, None]
+
     def discriminate(self, domain: str, positions: torch.Tensor) -> torch.Tensor:
         """ Patch scores of positions [B, T, J, 3], judged as motion of `domain`: [B, T - kernel_size + 1]. """
         condition = torch.full((positions.shape[0],), self.domain_ids[domain], device=positions.device)
@@ -245,6 +265,8 @@ class DMPMethod(RetargetingMethod):
           - "<domain>/position":       that reconstruction's joint positions
         and on every "<source>_to_<destination>" route:
           - latent_consistency: L1 between the source's latent and the retargeted motion's, re-encoded
+          - end_effector:       the retargeted motion's end-effector velocities against the source's, each
+                                over its own skeleton's height (see `end_effector_velocity`)
           - adversarial:        the retargeted motion's patches, judged as the destination domain, pushed to 1
         """
         cfg = self.cfg
@@ -264,6 +286,10 @@ class DMPMethod(RetargetingMethod):
 
             losses[f"{prefix}/latent_consistency"] = cfg.latent_consistency_lambda * F.l1_loss(
                 route.fake_latent, state.sources[source].latent
+            )
+            losses[f"{prefix}/end_effector"] = cfg.end_effector_lambda * F.mse_loss(
+                self.end_effector_velocity(destination, route.fake_positions, route.target_ids),
+                self.end_effector_velocity(source, state.sources[source].positions, state.sources[source].bank_ids),
             )
             losses[f"{prefix}/adversarial"] = cfg.adversarial_lambda * F.mse_loss(scores, torch.ones_like(scores))
 
