@@ -1,90 +1,106 @@
 """
-DMP configuration. The domain spec and the method parameters are SAN's (`DomainSpec`, `SANConfig`).
+DMP configuration.
 """
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
-from typing import Any, Dict
+from dataclasses import dataclass, field, replace
+from typing import TYPE_CHECKING, Any, Dict, Tuple
 
-from motion_retargeting.modules.discriminators import MotionDiscriminatorConfig
+import torch
 
-from .networks import MessagePassingConfig
+from .networks import BlockConfig, PatchDiscriminatorConfig
+
+if TYPE_CHECKING:
+    from .data import DMPMotionDataset
+
+
+@dataclass(frozen=True)
+class DomainSpec:
+    """ One motion domain: a skeleton topology and its skeleton banks. """
+    parents: torch.Tensor  # [J], root first with parent -1
+    offsets: torch.Tensor  # [K, J, 3], metres
+    mean: torch.Tensor     # [K, J + 1, 4]
+    std: torch.Tensor      # [K, J + 1, 4]
+
+    @property
+    def num_joints(self) -> int:
+        return self.parents.shape[0]
+
+    @property
+    def num_banks(self) -> int:
+        return self.offsets.shape[0]
+
+    def to(self, device: torch.device) -> DomainSpec:
+        """ The banks on `device`. The topology stays on the CPU, where the graph is computed from it. """
+        return replace(self, offsets=self.offsets.to(device), mean=self.mean.to(device), std=self.std.to(device))
+
+    @classmethod
+    def from_dataset(cls, dataset: DMPMotionDataset) -> DomainSpec:
+        return cls(parents=dataset.parents, offsets=dataset.offsets, mean=dataset.mean, std=dataset.std)
 
 
 @dataclass
-class MessagePassingBlocksConfig:
-    """ The message passing of a network's two blocks. """
-    block1: MessagePassingConfig
-    block2: MessagePassingConfig
+class DMPConfig:
+    # Adam betas of both optimizers
+    betas: Tuple[float, float] = (0.9, 0.999)
+
+    # Loss weights
+    reconstruction_lambda: float = 1.0
+    position_lambda: float = 100.0
+    latent_consistency_lambda: float = 1.0
+    adversarial_lambda: float = 1.0
+
+
+@dataclass
+class BlocksConfig:
+    """ A network's two blocks. """
+    block1: BlockConfig
+    block2: BlockConfig
 
     @classmethod
-    def from_dict(cls, cfg: Dict[str, Any]) -> MessagePassingBlocksConfig:
-        return cls(
-            block1=MessagePassingConfig(**cfg["block1"]),
-            block2=MessagePassingConfig(**cfg["block2"]),
-        )
+    def from_dict(cls, cfg: Dict[str, Any]) -> BlocksConfig:
+        return cls(block1=BlockConfig(**cfg["block1"]), block2=BlockConfig(**cfg["block2"]))
 
 
-def default_motion_encoder() -> MessagePassingBlocksConfig:
-    """ Convolutional message passing with SAN's temporal kernel, stride and channels. """
-    return MessagePassingBlocksConfig(
-        block1=MessagePassingConfig(
-            in_channels_per_joint=4,
-            out_channels_per_joint=8,
-            offset_in_channels_per_joint=3,
-            kernel_size=15,
-            stride=2,
-        ),
-        block2=MessagePassingConfig(
-            in_channels_per_joint=8,
-            out_channels_per_joint=16,
-            offset_in_channels_per_joint=6,
-            kernel_size=15,
-            stride=2,
-        ),
+def default_offset_encoder() -> BlocksConfig:
+    """ Static: each edge's XYZ offset in, one frame. """
+    return BlocksConfig(
+        block1=BlockConfig(in_channels=3, out_channels=6),
+        block2=BlockConfig(in_channels=6, out_channels=12),
     )
 
 
-def default_offset_encoder() -> MessagePassingBlocksConfig:
-    """ Static message passing over a [B, rows * 3, 1] input. """
-    return MessagePassingBlocksConfig(
-        block1=MessagePassingConfig(in_channels_per_joint=3, out_channels_per_joint=6),
-        block2=MessagePassingConfig(in_channels_per_joint=6, out_channels_per_joint=12),
+def default_motion_encoder() -> BlocksConfig:
+    """ Convolutional over time, each block halving the frames. Block i is injected the offsets of stage i. """
+    return BlocksConfig(
+        block1=BlockConfig(in_channels=4, out_channels=8, offset_channels=3, kernel_size=15, time_scale=2),
+        block2=BlockConfig(in_channels=8, out_channels=16, offset_channels=6, kernel_size=15, time_scale=2),
     )
 
 
-def default_motion_decoder() -> MessagePassingBlocksConfig:
-    return MessagePassingBlocksConfig(
-        block1=MessagePassingConfig(
-            in_channels_per_joint=16,
-            out_channels_per_joint=8,
-            offset_in_channels_per_joint=6,
-            kernel_size=15,
-        ),
-        block2=MessagePassingConfig(
-            in_channels_per_joint=8,
-            out_channels_per_joint=4,
-            offset_in_channels_per_joint=3,
-            kernel_size=15,
-        ),
+def default_motion_decoder() -> BlocksConfig:
+    """ The motion encoder mirrored: each block doubles the frames and is injected the offsets of its stage. """
+    return BlocksConfig(
+        block1=BlockConfig(in_channels=16, out_channels=8, offset_channels=6, kernel_size=15, time_scale=2),
+        block2=BlockConfig(in_channels=8, out_channels=4, offset_channels=3, kernel_size=15, time_scale=2),
     )
 
 
 @dataclass
 class DMPModelConfig:
-    motion_encoder: MessagePassingBlocksConfig = field(default_factory=default_motion_encoder)
-    offset_encoder: MessagePassingBlocksConfig = field(default_factory=default_offset_encoder)
-    motion_decoder: MessagePassingBlocksConfig = field(default_factory=default_motion_decoder)
-    motion_discriminator: MotionDiscriminatorConfig = field(default_factory=MotionDiscriminatorConfig)
+    offset_encoder: BlocksConfig = field(default_factory=default_offset_encoder)
+    motion_encoder: BlocksConfig = field(default_factory=default_motion_encoder)
+    motion_decoder: BlocksConfig = field(default_factory=default_motion_decoder)
+    motion_discriminator: PatchDiscriminatorConfig = field(default_factory=PatchDiscriminatorConfig)
 
     @classmethod
     def from_dict(cls, cfg: Dict[str, Any]) -> DMPModelConfig:
         """ Build from the `method.model` section of the YAML config; missing sections keep their defaults. """
         sections = {
-            "motion_encoder": MessagePassingBlocksConfig.from_dict,
-            "offset_encoder": MessagePassingBlocksConfig.from_dict,
-            "motion_decoder": MessagePassingBlocksConfig.from_dict,
-            "motion_discriminator": lambda section: MotionDiscriminatorConfig(**section),
+            "offset_encoder": BlocksConfig.from_dict,
+            "motion_encoder": BlocksConfig.from_dict,
+            "motion_decoder": BlocksConfig.from_dict,
+            "motion_discriminator": lambda section: PatchDiscriminatorConfig(**section),
         }
         return cls(**{name: build(cfg[name]) for name, build in sections.items() if name in cfg})

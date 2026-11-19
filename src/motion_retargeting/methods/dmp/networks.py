@@ -1,15 +1,14 @@
 """
-DMP's encoder and decoder: SAN's two-block layout, with dynamic message passing in place of the
-skeletal convolution.
+DMP's networks: an encoder, a decoder and a discriminator built without a skeleton. The graph they run
+on is an argument of `forward` (a `Stage` of `graph.skeleton_graph`), so one instance of each serves every
+skeleton.
 
-A skeletal convolution aggregates the edges within a fixed graph distance. Here the aggregated rows are
-decided by the pooling operation of the same block (`graph.pooling_neighbors`), so the neighbor sets and
-the layer widths both follow the graph at that stage.
+Features are [B, C, R, T]: C channels for each of a graph's R rows over T frames, with T = 1 for static
+offsets.
 """
 
 from __future__ import annotations
 
-import math
 from dataclasses import asdict, dataclass
 from typing import List, Optional
 
@@ -17,204 +16,212 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
-from motion_retargeting.modules.skeletal import SkeletalPooling, SkeletalUnpool
-
-from .graph import pooled_edge_list, pooling_neighbors, primitive_graph
+from .graph import NEIGHBOR_SETS, Stage
 
 
 @dataclass
-class MessagePassingConfig:
-    in_channels_per_joint: int
-    out_channels_per_joint: int
-    offset_in_channels_per_joint: int = 0  # 0: no static offset branch
-    kernel_size: int = 1  # 1: static message passing; larger (odd): convolutional over time
-    stride: int = 1
+class BlockConfig:
+    in_channels: int
+    out_channels: int
+    offset_channels: int = 0  # Channels of the encoded offsets injected into the block (0: none)
+    kernel_size: int = 1      # 1: static; larger (odd): convolutional over time
+    time_scale: int = 1       # Encoder blocks downsample time by it, decoder blocks upsample by it
 
 
-class MessagePassing(nn.Module):
+@dataclass
+class PatchDiscriminatorConfig:
+    hidden_dim: int = 256
+    kernel_size: int = 15
+
+
+class NeighborAggregation(nn.Module):
     """
-    Each row of the output aggregates the rows in `neighbors` of the input, every (row, neighbor) pair
-    through its own weights over `kernel_size` frames. The layer is as wide as the graph it is built for.
+    Combines the features of each row's neighbor sets into one vector for that row: every set is averaged,
+    whatever its size, and the averages are concatenated. One convolution over time, shared by all rows,
+    then maps that vector to the row's output.
+
+    The neighbor sets are an argument of `forward` and nothing about a graph is kept here. The weights are
+    sized by channels alone, so the rows and their neighbors may differ from one call to the next.
     """
+
+    def __init__(self, in_channels: int, out_channels: int, kernel_size: int = 1, stride: int = 1):
+        super().__init__()
+
+        self.conv = nn.Conv2d(
+            len(NEIGHBOR_SETS) * in_channels,
+            out_channels,
+            kernel_size=(1, kernel_size),
+            stride=(1, stride),
+            padding=(0, kernel_size // 2),
+            padding_mode="reflect",
+        )
+
+    def forward(self, x: torch.Tensor, neighbors: torch.Tensor) -> torch.Tensor:
+        """
+        x:         [B, C, R, T]
+        neighbors: [S, R, R], entry [s, r] holding the averaging weights of set s of row r
+        """
+        combined = torch.einsum("srn,bcnt->bscrt", neighbors, x)
+        return self.conv(combined.flatten(1, 2))
+
+
+class GroupPool(nn.Module):
+    """ Averages the rows of each pooling group into one row. The groups are an argument of `forward`. """
+
+    def forward(self, x: torch.Tensor, groups: torch.Tensor) -> torch.Tensor:
+        """ x: [B, C, R, T], groups: [R_pooled, R] -> [B, C, R_pooled, T] """
+        return torch.einsum("pr,bcrt->bcpt", groups, x)
+
+
+class GroupUnpool(nn.Module):
+    """ Copies each row back onto the rows of its pooling group. The groups are an argument of `forward`. """
+
+    def forward(self, x: torch.Tensor, groups: torch.Tensor) -> torch.Tensor:
+        """ x: [B, C, R_pooled, T], groups: [R_pooled, R] -> [B, C, R, T] """
+        return torch.einsum("pr,bcpt->bcrt", (groups > 0).to(x.dtype), x)
+
+
+def inject(x: torch.Tensor, offset: Optional[torch.Tensor]) -> torch.Tensor:
+    """ Appends each row's static offset features, [B, C_offset, R, 1], to its features on every frame. """
+    if offset is None:
+        return x
+    return torch.cat([x, offset.expand(-1, -1, -1, x.shape[-1])], dim=1)
+
+
+class EncoderBlock(nn.Module):
+    """ NeighborAggregation -> GroupPool -> LeakyReLU, on the stage passed to `forward`. """
 
     def __init__(
         self,
-        neighbors: List[List[int]],
-        in_channels_per_joint: int,
-        out_channels_per_joint: int,
-        offset_in_channels_per_joint: int = 0,
+        in_channels: int,
+        out_channels: int,
+        offset_channels: int = 0,
         kernel_size: int = 1,
-        stride: int = 1,
+        time_scale: int = 1,
     ):
         super().__init__()
 
-        num_rows = len(neighbors)
-
-        self.neighbors = neighbors
-        self.in_channels_per_joint = in_channels_per_joint
-        self.out_channels_per_joint = out_channels_per_joint
-        self.stride = stride
-        self.padding = kernel_size // 2
-
-        self.weight = nn.Parameter(
-            torch.zeros(num_rows * out_channels_per_joint, num_rows * in_channels_per_joint, kernel_size)
-        )
-        self.bias = nn.Parameter(torch.zeros(num_rows * out_channels_per_joint))
-        self.register_buffer("mask", torch.zeros_like(self.weight), persistent=False)
-
-        # Static offset features of the same rows, aggregated over the same neighbors.
-        self.offset_message_passing = (
-            MessagePassing(neighbors, offset_in_channels_per_joint, out_channels_per_joint)
-            if offset_in_channels_per_joint else None
-        )
-
-        self.init_weights()
-
-    @torch.no_grad()
-    def init_weights(self) -> None:
-        """ Open each row's neighbor channels in the mask, and draw its weights and bias from that fan-in. """
-        channels = self.out_channels_per_joint
-        kernel_size = self.weight.shape[-1]
-
-        for row, sources in enumerate(self.neighbors):
-            out = slice(row * channels, (row + 1) * channels)
-            columns = [
-                source * self.in_channels_per_joint + i
-                for source in sources
-                for i in range(self.in_channels_per_joint)
-            ]
-            bound = 1 / math.sqrt(len(columns) * kernel_size)
-
-            self.mask[out, columns] = 1
-            self.weight[out, columns] = torch.empty(channels, len(columns), kernel_size).uniform_(-bound, bound)
-            self.bias[out] = torch.empty(channels).uniform_(-bound, bound)
-
-    def forward(self, x: torch.Tensor, offset: Optional[torch.Tensor] = None) -> torch.Tensor:
-        """
-        x:      [B, rows * in_channels, T]
-        offset: [B, rows * offset_in_channels, 1], static features added to every frame of the output
-        """
-        if self.padding:
-            x = F.pad(x, pad=(self.padding, self.padding), mode="reflect")
-        output = F.conv1d(x, self.weight * self.mask, self.bias, stride=self.stride)
-
-        if offset is not None:
-            output = output + self.offset_message_passing(offset) / 100
-
-        return output
-
-
-class MessagePassingEncBlock(nn.Module):
-    """
-    MessagePassing -> SkeletalPooling -> LeakyReLU. Each row aggregates the rows it is about to be pooled
-    with, and the global rows.
-    """
-
-    def __init__(
-        self,
-        edge_list: List[List[int]],
-        message_passing: MessagePassingConfig,
-        last_pool: bool = False,
-    ):
-        super().__init__()
-
-        self.pool = SkeletalPooling(edge_list, message_passing.out_channels_per_joint, last_pool=last_pool)
-        self.pooled_edges = self.pool.pooled_info.pooled_edges
-
-        self.message_passing = MessagePassing(
-            pooling_neighbors(edge_list, self.pooled_edges),
-            **asdict(message_passing),
-        )
+        self.aggregation = NeighborAggregation(in_channels + offset_channels, out_channels, kernel_size, stride=time_scale)
+        self.pool = GroupPool()
         self.activation = nn.LeakyReLU(negative_slope=0.2)
 
-        # The graph this block pools onto.
-        self.pooled_edge_list = pooled_edge_list(edge_list, self.pooled_edges)
-
-    def forward(self, x: torch.Tensor, offset: Optional[torch.Tensor] = None) -> torch.Tensor:
-        return self.activation(self.pool(self.message_passing(x, offset=offset)))
+    def forward(self, x: torch.Tensor, stage: Stage, offset: Optional[torch.Tensor] = None) -> torch.Tensor:
+        y = self.aggregation(inject(x, offset), stage.neighbors)
+        return self.activation(self.pool(y, stage.groups))
 
 
-class MessagePassingEncoder(nn.Module):
+class Encoder(nn.Module):
     """
-    Exactly two pooling operations: the first merges each chain's edges in pairs, the second merges what is
-    left of every chain. Whatever the joint counts along its chains, the skeleton is then on its primitive
-    graph, one edge per chain between the root, the branching joints and the leaves.
+    Two blocks, one per pooling operation, taking a skeleton's features from its own edges to its primitive
+    graph. Static (kernel 1) it encodes the offsets, and convolutional over time it encodes the motion.
     """
 
-    def __init__(
-        self,
-        edge_list: List[List[int]],
-        block1: MessagePassingConfig,
-        block2: MessagePassingConfig,
-        return_all: bool = False,
-    ):
+    def __init__(self, block1: BlockConfig, block2: BlockConfig):
         super().__init__()
 
-        self.return_all = return_all
-
-        self.block1 = MessagePassingEncBlock(edge_list, block1)
-        self.block2 = MessagePassingEncBlock(self.block1.pooled_edge_list, block2, last_pool=True)
-
-        self.primitive_graph = primitive_graph(self.block2.pooled_edge_list)
+        self.block1 = EncoderBlock(**asdict(block1))
+        self.block2 = EncoderBlock(**asdict(block2))
 
     def forward(
         self,
         x: torch.Tensor,
-        offset: Optional[List[torch.Tensor]] = None,
-    ) -> torch.Tensor | List[torch.Tensor]:
+        stages: List[Stage],
+        offsets: Optional[List[torch.Tensor]] = None,
+    ) -> List[torch.Tensor]:
         """
-        x:      [B, rows * channels, T]
-        offset: static features of each block, as returned by a `return_all` encoder
+        x:       [B, C, R, T] on the skeleton's own graph
+        stages:  the skeleton's two stages
+        offsets: the encoded offsets of that skeleton at every stage, injected into the block of each stage
+        returns: the features at every stage, the input and then each block's output
         """
-        y1 = self.block1(x, offset=offset[0] if offset else None)
-        y2 = self.block2(y1, offset=offset[1] if offset else None)
+        y1 = self.block1(x, stages[0], offsets[0] if offsets else None)
+        y2 = self.block2(y1, stages[1], offsets[1] if offsets else None)
 
-        return [x, y1, y2] if self.return_all else y2
+        return [x, y1, y2]
 
 
-class MessagePassingDecBlock(nn.Module):
-    """ Upsample -> SkeletalUnpool -> MessagePassing -> Optional[LeakyReLU], undoing one encoder block. """
+class DecoderBlock(nn.Module):
+    """ Upsample -> GroupUnpool -> NeighborAggregation -> Optional[LeakyReLU], on the stage passed to `forward`. """
 
     def __init__(
         self,
-        encoder_block: MessagePassingEncBlock,
-        message_passing: MessagePassingConfig,
+        in_channels: int,
+        out_channels: int,
+        offset_channels: int = 0,
+        kernel_size: int = 1,
+        time_scale: int = 1,
         activation: bool = True,
     ):
         super().__init__()
 
-        self.upsample = nn.Upsample(scale_factor=2, mode="linear", align_corners=False)
-        self.unpool = SkeletalUnpool(encoder_block.pooled_edges, message_passing.in_channels_per_joint)
-        self.message_passing = MessagePassing(encoder_block.message_passing.neighbors, **asdict(message_passing))
+        self.upsample = nn.Upsample(scale_factor=(1, time_scale), mode="bilinear", align_corners=False)
+        self.unpool = GroupUnpool()
+        self.aggregation = NeighborAggregation(in_channels + offset_channels, out_channels, kernel_size)
         self.activation = nn.LeakyReLU(negative_slope=0.2) if activation else nn.Identity()
 
-    def forward(self, x: torch.Tensor, offset: Optional[torch.Tensor] = None) -> torch.Tensor:
-        y = self.unpool(self.upsample(x))
-        return self.activation(self.message_passing(y, offset=offset))
+    def forward(self, x: torch.Tensor, stage: Stage, offset: Optional[torch.Tensor] = None) -> torch.Tensor:
+        y = self.unpool(self.upsample(x), stage.groups)
+        return self.activation(self.aggregation(inject(y, offset), stage.neighbors))
 
 
-class MessagePassingDecoder(nn.Module):
+class Decoder(nn.Module):
     """
-    Each block's reverse message passing runs on the graph an encoder block pooled from, so its width and
-    neighbors are those of the encoded offsets at that stage and the output has the skeleton's own edge
-    count. The final block has no activation.
+    Two blocks, undoing the two pooling operations of the stages passed to `forward`, last first. Those are
+    the target skeleton's, so each reverse aggregation runs on as many rows as the target's encoded offsets
+    have at that stage and the output has the target's edges, whichever skeleton the latent came from.
+    The final block has no activation.
     """
 
-    def __init__(
-        self,
-        encoder: MessagePassingEncoder,
-        block1: MessagePassingConfig,
-        block2: MessagePassingConfig,
-    ):
+    def __init__(self, block1: BlockConfig, block2: BlockConfig):
         super().__init__()
 
-        self.block1 = MessagePassingDecBlock(encoder.block2, block1)
-        self.block2 = MessagePassingDecBlock(encoder.block1, block2, activation=False)
+        self.block1 = DecoderBlock(**asdict(block1))
+        self.block2 = DecoderBlock(**asdict(block2), activation=False)
 
-    def forward(self, x: torch.Tensor, offset: Optional[List[torch.Tensor]] = None) -> torch.Tensor:
+    def forward(
+        self,
+        x: torch.Tensor,
+        stages: List[Stage],
+        offsets: Optional[List[torch.Tensor]] = None,
+    ) -> torch.Tensor:
         """
-        x:      [B, pooled rows * channels, T_ds]
-        offset: static features per block, as returned by a `return_all` encoder
+        x:       [B, C, R_primitive, T_ds] on the primitive graph
+        stages:  the target skeleton's two stages
+        offsets: the encoded offsets of the target skeleton at every stage
         """
-        y = self.block1(x, offset=offset[1] if offset else None)
-        return self.block2(y, offset=offset[0] if offset else None)
+        y = self.block1(x, stages[1], offsets[1] if offsets else None)
+        return self.block2(y, stages[0], offsets[0] if offsets else None)
+
+
+class PatchDiscriminator(nn.Module):
+    """
+    One positional patch discriminator for every motion domain. It reads joint positions over a temporal
+    patch together with the domain they are judged as: that domain's embedding shifts the patch features,
+    so the same patch can be real for one domain and fake for another. Returns one sigmoid score per patch.
+
+    Skeletons of fewer than `max_joints` joints are zero-padded to the input width.
+    """
+
+    def __init__(self, num_domains: int, max_joints: int, hidden_dim: int = 256, kernel_size: int = 15):
+        super().__init__()
+
+        self.max_joints = max_joints
+
+        self.conv1 = nn.Conv1d(max_joints * 3, hidden_dim, kernel_size=kernel_size)
+        self.domain = nn.Embedding(num_domains, hidden_dim)
+        self.conv2 = nn.Conv1d(hidden_dim, hidden_dim // 2, kernel_size=1)
+        self.conv3 = nn.Conv1d(hidden_dim // 2, 1, kernel_size=1)
+        self.activation = nn.LeakyReLU(negative_slope=0.2)
+
+    def forward(self, positions: torch.Tensor, domain: torch.Tensor) -> torch.Tensor:
+        """
+        positions: [B, T, J, 3]
+        domain:    [B], long, the motion domain each sample is judged as
+        returns:   [B, T - kernel_size + 1]
+        """
+        x = F.pad(positions, (0, 0, 0, self.max_joints - positions.shape[2]))
+        x = x.flatten(2).transpose(1, 2)  # [B, max_joints * 3, T]
+
+        x = self.activation(self.conv1(x) + self.domain(domain).unsqueeze(-1))
+        x = self.activation(self.conv2(x))
+        return torch.sigmoid(self.conv3(x)).squeeze(1)
