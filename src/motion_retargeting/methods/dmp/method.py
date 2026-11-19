@@ -263,6 +263,7 @@ class DMPMethod(RetargetingMethod):
         Weighted generator terms, each logged on its own:
           - "<domain>/reconstruction": the normalized rows of the motion decoded back onto its own bank
           - "<domain>/position":       that reconstruction's joint positions
+          - "<domain>/root_position":  that reconstruction's root position, over the skeleton height of its bank
         and on every "<source>_to_<destination>" route:
           - latent_consistency: L1 between the source's latent and the retargeted motion's, re-encoded
           - end_effector:       the retargeted motion's end-effector velocities against the source's, each
@@ -278,6 +279,11 @@ class DMPMethod(RetargetingMethod):
             )
             losses[f"{name}/position"] = cfg.position_lambda * F.mse_loss(
                 source.reconstruction_positions, source.positions
+            )
+            # Entry 0 of the positions is the root's world position.
+            heights = self.heights[name][source.bank_ids][:, None, None]
+            losses[f"{name}/root_position"] = cfg.root_position_lambda * F.mse_loss(
+                source.reconstruction_positions[:, :, 0] / heights, source.positions[:, :, 0] / heights
             )
 
         for (source, destination), route in state.routes.items():

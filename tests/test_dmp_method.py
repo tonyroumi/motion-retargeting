@@ -92,6 +92,14 @@ def make_method(specs=None, **cfg) -> DMPMethod:
     return DMPMethod(DMPModelConfig(), specs if specs is not None else make_specs(), device="cpu", cfg=DMPConfig(**cfg))
 
 
+def generator_terms(metrics):
+    """ The generator's terms among a train step's metrics: all but the discriminator's and the totals. """
+    return {
+        name: value for name, value in metrics.items()
+        if not name.startswith("total/") and not name.endswith("/discriminator")
+    }
+
+
 class TestData:
     def test_rows_are_the_edges_then_the_global_rotation_then_the_global_position(self):
         motion = clip(len(CMU_PARENTS))
@@ -343,11 +351,34 @@ class TestTraining:
 
         # Every route's term is in the objective the generator steps on.
         metrics = method.train_step(batch)
-        terms = {
-            name: value for name, value in metrics.items()
-            if not name.startswith("total/") and not name.endswith("/discriminator")
-        }
+        terms = generator_terms(metrics)
         assert all(f"{origin}_to_{destination}/end_effector" in terms for origin in ends for destination in ends)
+        assert metrics["total/generator"] == pytest.approx(sum(terms.values()), rel=1e-4)
+
+    def test_root_position_term(self):
+        torch.manual_seed(0)
+        method = make_method(root_position_lambda=3.0)
+        batch = make_batch(method.domain_specs)
+        state = method.forward_state(batch)
+        source, spec = state.sources["group_b"], method.domain_specs["group_b"]
+
+        def root(motion):
+            """ The global position row, denormalized, over the skeleton height of each sample's bank. """
+            mean, std = spec.mean[source.bank_ids][:, None, -1, :3], spec.std[source.bank_ids][:, None, -1, :3]
+            return (motion[:, :, -1, :3] * std + mean) / method.heights["group_b"][source.bank_ids][:, None, None]
+
+        expected = 3.0 * F.mse_loss(root(source.reconstruction), root(source.motion))
+        assert expected > 0
+        assert torch.isclose(method.compute_generator_losses(state)["group_b/root_position"], expected, rtol=1e-4)
+
+        # The reconstruction equal to the input.
+        source.reconstruction, source.reconstruction_positions = source.motion, source.positions
+        assert method.compute_generator_losses(state)["group_b/root_position"] == 0
+
+        # Each domain's term is in the objective the generator steps on.
+        metrics = method.train_step(batch)
+        terms = generator_terms(metrics)
+        assert "group_a/root_position" in terms and "group_b/root_position" in terms
         assert metrics["total/generator"] == pytest.approx(sum(terms.values()), rel=1e-4)
 
     def test_a_non_finite_update_is_skipped_with_a_warning(self):

@@ -48,6 +48,8 @@ class DMPConfig:
     # Loss weights
     reconstruction_lambda: float = 1.0
     position_lambda: float = 100.0
+    # On the root's position over the skeleton height
+    root_position_lambda: float = 250.0
     latent_consistency_lambda: float = 1.0
     # On per-frame end-effector displacements over the skeleton height, which are small
     end_effector_lambda: float = 2000.0

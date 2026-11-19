@@ -84,6 +84,8 @@ method:
     # Loss weights
     reconstruction_lambda: 1.0
     position_lambda: 100.0
+    # On the root's position over the skeleton height
+    root_position_lambda: 250.0
     latent_consistency_lambda: 1.0
     # On per-frame end-effector displacements over the skeleton height, which are small
     end_effector_lambda: 2000.0
