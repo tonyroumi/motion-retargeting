@@ -9,8 +9,8 @@ Known deviations from the original Mixamo assets, on purpose:
     `resample_indices`), rather than Mixamo's literal `::2`.
   - A "skeleton bank" stands in for a Mixamo character: clips share a bank only when their offset
     tensors are exactly equal. That says nothing about the identity of the captured subject.
-  - Like the official code, statistics are fit before the holdout, so the holdout includes windows the
-    statistics saw. It is a reproduction diagnostic, not clean evidence of generalization.
+  - Unlike the official code, which fits statistics before the holdout, each bank's windows are split
+    first and its statistics are fit on its training windows alone; the holdout is normalized with them.
 """
 
 from __future__ import annotations
@@ -137,11 +137,16 @@ class PANMotionDataset(Dataset):
 
 
 def fit_statistics(motion: torch.Tensor, bank_ids: torch.Tensor, num_banks: int) -> Tuple[torch.Tensor, torch.Tensor]:
-    """ Per-bank, per-channel mean / sample std over all of the bank's windows and frames. """
+    """ Per-bank, per-channel mean / sample std over all of the given windows and frames of each bank. """
     mean = torch.zeros(num_banks, motion.shape[-1], dtype=motion.dtype)
     std = torch.ones(num_banks, motion.shape[-1], dtype=motion.dtype)
     for bank in range(num_banks):
         windows = motion[bank_ids == bank]
+        if windows.shape[0] * windows.shape[1] < 2:
+            raise ValueError(
+                f"Skeleton bank {bank} has {windows.shape[0]} window(s) of {motion.shape[1]} frame(s) to fit its "
+                f"statistics on; a std needs at least two frames. Give the bank more windows or lower holdout_percent."
+            )
         mean[bank] = windows.mean(dim=(0, 1))
         bank_std = windows.var(dim=(0, 1)).sqrt()
         std[bank] = torch.where(bank_std < MIN_STD, torch.ones_like(bank_std), bank_std)
@@ -149,7 +154,10 @@ def fit_statistics(motion: torch.Tensor, bank_ids: torch.Tensor, num_banks: int)
 
 
 def build_from_collections(collections: List[MotionCollection], config: PANDataConfig) -> PANMotionDataset:
-    """ Windows, skeleton banks and statistics of one domain; every collection shares one topology. """
+    """
+    Windows, skeleton banks and statistics of one domain; every collection shares one topology. The
+    statistics here cover all windows; `split_holdout` replaces them with the training windows' own.
+    """
     parents = collections[0].topology.parents
     body_joints = collections[0].topology.body_joints
     for collection in collections[1:]:
@@ -205,7 +213,10 @@ def build_from_collections(collections: List[MotionCollection], config: PANDataC
 
 
 def split_holdout(dataset: PANMotionDataset, holdout_percent: int = 5) -> Tuple[PANMotionDataset, PANMotionDataset]:
-    """ (train, holdout): each bank's first windows, in order, train; only training samples are augmented. """
+    """
+    (train, holdout): each bank's first windows, in order, train; only training samples are augmented.
+    Both are normalized with statistics fit on the training windows alone; the holdout never contributes.
+    """
     train_indices, holdout_indices = [], []
     for bank in range(dataset.num_banks):
         indices = (dataset.bank_ids == bank).nonzero().flatten()
@@ -213,10 +224,11 @@ def split_holdout(dataset: PANMotionDataset, holdout_percent: int = 5) -> Tuple[
         train_indices.append(indices[:num_train])
         holdout_indices.append(indices[num_train:])
 
-    return (
-        dataset.subset(torch.cat(train_indices), augment=True),
-        dataset.subset(torch.cat(holdout_indices), augment=False),
-    )
+    train = dataset.subset(torch.cat(train_indices), augment=True)
+    holdout = dataset.subset(torch.cat(holdout_indices), augment=False)
+    train.mean, train.std = fit_statistics(train.motion, train.bank_ids, dataset.num_banks)
+    holdout.mean, holdout.std = train.mean, train.std
+    return train, holdout
 
 
 def build_pan_splits(dataset_cfg: Dict[str, Any]) -> Tuple[Dict[str, PANMotionDataset], Dict[str, PANMotionDataset]]:

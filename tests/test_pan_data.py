@@ -14,6 +14,7 @@ from motion_retargeting.data.representations.skeleton import SkeletonTopology
 from motion_retargeting.methods.pan.data import (
     PANDataConfig,
     build_from_collections,
+    fit_statistics,
     resample_indices,
     split_holdout,
     to_edge_channels,
@@ -157,11 +158,27 @@ class TestHoldout:
             assert torch.equal(train.motion[train.bank_ids == bank], windows[:num_train])
             assert torch.equal(holdout.motion[holdout.bank_ids == bank], windows[num_train:])
 
-    def test_statistics_are_fit_before_the_holdout(self):
+    def test_statistics_are_fit_on_the_training_windows_alone(self):
         dataset = self.make_dataset()
         train, holdout = split_holdout(dataset, 5)
-        assert train.mean is dataset.mean and holdout.mean is dataset.mean
-        assert train.std is dataset.std and holdout.std is dataset.std
+        mean, std = fit_statistics(train.motion, train.bank_ids, dataset.num_banks)
+        assert torch.equal(train.mean, mean) and torch.equal(train.std, std)
+        assert holdout.mean is train.mean and holdout.std is train.std
+        assert not torch.equal(train.mean, dataset.mean)
+
+    def test_a_holdout_window_does_not_change_the_statistics(self):
+        dataset = self.make_dataset()
+        train, _ = split_holdout(dataset, 5)
+        changed = self.make_dataset()
+        last = (changed.bank_ids == 0).nonzero().flatten()[-1]
+        changed.motion[last] += 100.0
+        changed_train, changed_holdout = split_holdout(changed, 5)
+        assert torch.equal(changed_train.mean, train.mean) and torch.equal(changed_train.std, train.std)
+        assert torch.equal(changed_holdout.mean, train.mean)
+
+    def test_a_bank_without_training_windows_is_rejected(self):
+        with pytest.raises(ValueError, match="Skeleton bank 0 has 0 window"):
+            split_holdout(self.make_dataset(), 100)
 
     def test_only_training_samples_reverse_in_time(self):
         dataset = self.make_dataset()

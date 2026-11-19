@@ -170,7 +170,8 @@ class PANMethod(RetargetingMethod):
           - retarget_latent_l1, retarget_realism: of the cross-domain route
 
         There is no paired ground truth here: neither is paired retarget accuracy, and neither is
-        comparable to a paper score. The holdout's statistics include its own windows.
+        comparable to a paper score. The holdout is normalized with statistics fit on the training
+        windows alone, unlike the official code, whose statistics include the holdout.
         """
         state = self.forward_state(batch)
         domains = self.model.domains
@@ -366,7 +367,7 @@ class PANMethod(RetargetingMethod):
             "official_commit": OFFICIAL_COMMIT,
             "representation": "edge_parent_quaternions_root_velocity_xyz_yaw",
             "physical_units": "metres",
-            "normalization_scope": "per_skeleton_bank_all_channels_before_holdout",
+            "normalization_scope": "per_skeleton_bank_all_channels_training_windows_only",
             "domains": {
                 name: {
                     "parents": spec.parents.tolist(),

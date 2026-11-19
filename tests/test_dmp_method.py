@@ -22,6 +22,7 @@ from motion_retargeting.methods.dmp.config import DMPConfig, DMPModelConfig, Dom
 from motion_retargeting.methods.dmp.data import (
     DMPDataConfig,
     build_from_collections,
+    fit_statistics,
     resample_indices,
     split_holdout,
     to_rows,
@@ -142,7 +143,24 @@ class TestData:
         train, holdout = split_holdout(dataset, holdout_percent=34)
 
         assert train.bank_ids.tolist() == [0] * 3 + [1] and holdout.bank_ids.tolist() == [0] * 3 + [1] * 2
-        assert train.offsets is dataset.offsets and holdout.mean is dataset.mean
+        assert train.offsets is dataset.offsets
+
+    def test_statistics_are_fit_on_the_training_windows_alone(self):
+        dataset = build_from_collections([collection_for(CMU_PARENTS)], DMPDataConfig())
+        train, holdout = split_holdout(dataset, holdout_percent=34)
+        mean, std = fit_statistics(train.motion, train.bank_ids, dataset.num_banks)
+        assert torch.equal(train.mean, mean) and torch.equal(train.std, std)
+        assert holdout.mean is train.mean and holdout.std is train.std
+
+        # Changing a held-out window changes nothing.
+        dataset.motion[-1] += 100.0
+        changed_train, _ = split_holdout(dataset, holdout_percent=34)
+        assert torch.equal(changed_train.mean, train.mean) and torch.equal(changed_train.std, train.std)
+
+    def test_a_bank_without_training_windows_is_rejected(self):
+        dataset = build_from_collections([collection_for(CMU_PARENTS)], DMPDataConfig())
+        with pytest.raises(ValueError, match="Skeleton bank 0 has 0 window"):
+            split_holdout(dataset, holdout_percent=100)
 
     def test_a_group_must_share_one_topology(self):
         with pytest.raises(ValueError, match="one skeleton topology"):

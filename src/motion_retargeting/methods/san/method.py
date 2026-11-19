@@ -175,7 +175,8 @@ class SANMethod(RetargetingMethod):
           - retarget_latent_l1, retarget_realism, retarget_ee_velocity: of the cross-domain route
 
         There is no paired ground truth here: none of these is paired retarget accuracy, and none is
-        comparable to a paper score. The holdout's statistics include its own windows.
+        comparable to a paper score. The holdout is normalized with statistics fit on the training
+        windows alone, unlike the official code, whose statistics include the holdout.
         """
         state = self.forward_state(batch)
         domains = self.model.domains
@@ -379,7 +380,7 @@ class SANMethod(RetargetingMethod):
             "official_commit": OFFICIAL_COMMIT,
             "representation": "edge_parent_quaternions_absolute_root_xyz",
             "physical_units": "metres_with_static_path_offsets_in_centimetres",
-            "normalization_scope": "per_skeleton_bank_all_channels_before_holdout",
+            "normalization_scope": "per_skeleton_bank_all_channels_training_windows_only",
             "kept_accidents": [
                 "global_token_reads_edge_0_neighbors",
                 "joint_offset_rows_through_edge_masks",

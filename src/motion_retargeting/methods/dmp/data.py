@@ -6,8 +6,8 @@ Row e is edge e and carries the local rotation of the joint it ends at, joint e 
 the global rotation, which is the root joint's, and the global position, the root's XYZ with a zero fourth
 channel. A skeleton of J joints so has J + 1 rows of 4 channels, whatever J is.
 
-A "skeleton bank" is the set of clips whose offsets are exactly equal. Each bank has its own statistics,
-fit on all of its windows before the holdout is split off.
+A "skeleton bank" is the set of clips whose offsets are exactly equal. Each bank has its own statistics:
+its windows are split into train and holdout first, and the statistics are fit on its training windows alone.
 """
 
 from __future__ import annotations
@@ -93,11 +93,16 @@ class DMPMotionDataset(Dataset):
 
 
 def fit_statistics(motion: torch.Tensor, bank_ids: torch.Tensor, num_banks: int) -> Tuple[torch.Tensor, torch.Tensor]:
-    """ Per-bank, per-channel mean / std over all of the bank's windows and frames: [K, J + 1, 4] each. """
+    """ Per-bank, per-channel mean / std over all of the given windows and frames of each bank: [K, J + 1, 4] each. """
     mean = torch.zeros(num_banks, *motion.shape[2:], dtype=motion.dtype)
     std = torch.ones_like(mean)
     for bank in range(num_banks):
         windows = motion[bank_ids == bank]
+        if windows.shape[0] * windows.shape[1] < 2:
+            raise ValueError(
+                f"Skeleton bank {bank} has {windows.shape[0]} window(s) of {motion.shape[1]} frame(s) to fit its "
+                f"statistics on; a std needs at least two frames. Give the bank more windows or lower holdout_percent."
+            )
         mean[bank] = windows.mean(dim=(0, 1))
         bank_std = windows.std(dim=(0, 1))
         std[bank] = torch.where(bank_std < MIN_STD, torch.ones_like(bank_std), bank_std)
@@ -105,7 +110,10 @@ def fit_statistics(motion: torch.Tensor, bank_ids: torch.Tensor, num_banks: int)
 
 
 def build_from_collections(collections: List[MotionCollection], config: DMPDataConfig) -> DMPMotionDataset:
-    """ Windows, skeleton banks and statistics of one domain; every collection shares one topology. """
+    """
+    Windows, skeleton banks and statistics of one domain; every collection shares one topology. The
+    statistics here cover all windows; `split_holdout` replaces them with the training windows' own.
+    """
     parents = collections[0].topology.parents
     for collection in collections[1:]:
         if not torch.equal(collection.topology.parents, parents):
@@ -151,7 +159,10 @@ def build_from_collections(collections: List[MotionCollection], config: DMPDataC
 
 
 def split_holdout(dataset: DMPMotionDataset, holdout_percent: int = 5) -> Tuple[DMPMotionDataset, DMPMotionDataset]:
-    """ (train, holdout): each bank's first windows, in order, train and its last ones are held out. """
+    """
+    (train, holdout): each bank's first windows, in order, train and its last ones are held out. Both are
+    normalized with statistics fit on the training windows alone; the holdout never contributes.
+    """
     train_indices, holdout_indices = [], []
     for bank in range(dataset.num_banks):
         indices = (dataset.bank_ids == bank).nonzero().flatten()
@@ -159,7 +170,10 @@ def split_holdout(dataset: DMPMotionDataset, holdout_percent: int = 5) -> Tuple[
         train_indices.append(indices[:num_train])
         holdout_indices.append(indices[num_train:])
 
-    return dataset.subset(torch.cat(train_indices)), dataset.subset(torch.cat(holdout_indices))
+    train, holdout = dataset.subset(torch.cat(train_indices)), dataset.subset(torch.cat(holdout_indices))
+    train.mean, train.std = fit_statistics(train.motion, train.bank_ids, dataset.num_banks)
+    holdout.mean, holdout.std = train.mean, train.std
+    return train, holdout
 
 
 def build_dmp_splits(dataset_cfg: Dict[str, Any]) -> Tuple[Dict[str, DMPMotionDataset], Dict[str, DMPMotionDataset]]:
