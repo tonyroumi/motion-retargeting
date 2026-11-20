@@ -441,7 +441,10 @@ class DMPMethod(RetargetingMethod):
                 raise ValueError(incompatible + "its skeleton banks differ")
             for name in ("mean", "std"):
                 if not torch.equal(saved_skeleton[name].cpu(), skeleton[name]):
-                    raise ValueError(incompatible + "its normalization statistics differ")
+                    raise ValueError(
+                        incompatible + "its normalization statistics differ (also the case for checkpoints saved "
+                        "before the two global rows shared their statistics across banks; retrain those)"
+                    )
 
         self.model.load_state_dict(state_dict["model"])
         self.generator_optimizer.load_state_dict(state_dict["generator_optimizer"])

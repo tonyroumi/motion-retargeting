@@ -5,6 +5,8 @@ source, the shared model, the objective, checkpoints and registration.
 
 from __future__ import annotations
 
+import math
+
 import runpy
 from dataclasses import replace
 import sys
@@ -32,7 +34,8 @@ from motion_retargeting.methods.dmp.data import (
     split_holdout,
     to_rows,
 )
-from motion_retargeting.methods.dmp.kinematics import world_positions
+from motion_retargeting.kinematics.quaternions import quat_apply
+from motion_retargeting.methods.dmp.kinematics import skeleton_height, world_positions
 from motion_retargeting.methods.dmp.method import DMPMethod
 from motion_retargeting.methods.dmp.model import DMPModel
 from motion_retargeting.training.trainer import Trainer, TrainerConfig
@@ -237,6 +240,101 @@ class TestData:
         assert torch.equal(spec.skeletons[0].offsets[2:], tall)
         # The holdout is normalized with the training windows' statistics.
         assert all(h.mean is t.mean and h.std is t.std for t, h in zip(train.skeletons, holdout.skeletons))
+
+    def test_the_root_rows_share_one_set_of_statistics_across_every_bank(self, monkeypatch):
+        monkeypatch.setattr("motion_retargeting.methods.dmp.data.build_adapter", Source)
+        train, holdout = build_dmp_splits({"sources": ["amass", "cmu", "amass_tall"], "params": {"holdout_percent": 34}})
+
+        # Every bank of every topology: the same global rotation statistics, and the same global position
+        # statistics in skeleton heights.
+        rotation_mean, rotation_std, position_mean, position_std = [], [], [], []
+        for skeleton in train.skeletons:
+            height = skeleton_height(skeleton.offsets, skeleton.parents.tolist())[:, None]
+            rotation_mean.append(skeleton.mean[:, -2])
+            rotation_std.append(skeleton.std[:, -2])
+            position_mean.append(skeleton.mean[:, -1] / height)
+            position_std.append(skeleton.std[:, -1, :3] / height)
+            assert torch.equal(skeleton.std[:, -1, 3], torch.ones(skeleton.num_banks))
+        for rows in (rotation_mean, rotation_std, position_mean, position_std):
+            rows = torch.cat(rows)
+            assert torch.allclose(rows, rows[:1].expand_as(rows), atol=1e-6)
+
+        # They are fit on every training window and frame of the domain; the edge rows stay per bank.
+        windows = [s.motion for s in train.skeletons]
+        rotations = torch.cat([w[:, :, -2].reshape(-1, 4) for w in windows])
+        assert torch.allclose(rotation_mean[0][0], rotations.mean(0), atol=1e-6)
+        assert torch.allclose(rotation_std[0][0], rotations.std(0), atol=1e-6)
+        for skeleton in train.skeletons:
+            mean, std = fit_statistics(skeleton.motion, skeleton.bank_ids, skeleton.num_banks)
+            assert torch.equal(skeleton.mean[:, :-2], mean[:, :-2]) and torch.equal(skeleton.std[:, :-2], std[:, :-2])
+        assert all(h.mean is t.mean and h.std is t.std for t, h in zip(train.skeletons, holdout.skeletons))
+
+    def test_a_retargets_denormalized_root_is_the_reconstructions(self, monkeypatch):
+        """ The decoder's root rows are the same for every target bank, so are the denormalized ones. """
+        monkeypatch.setattr("motion_retargeting.methods.dmp.data.build_adapter", Source)
+        train, _ = build_dmp_splits({"sources": ["amass", "cmu", "amass_tall"], "params": {"holdout_percent": 34}})
+        spec = DomainSpec.from_dataset(train)
+        roots = torch.randn(64, 2, 4)  # One decoder output of the two root rows.
+
+        def denormalize(bank_id):
+            (skeleton,), (bank,) = spec.locate(torch.tensor([bank_id]))
+            skeleton = spec.skeletons[int(skeleton)]
+            height = skeleton_height(skeleton.offsets[bank:bank + 1], skeleton.parents.tolist())[0]
+            rows = roots * skeleton.std[bank, -2:] + skeleton.mean[bank, -2:]
+            return rows[:, 0], rows[:, 1, :3] / height
+
+        rotation, position = denormalize(0)  # The reconstruction, on its own bank.
+        for target in range(1, spec.num_banks):  # Its retargets, other banks of both topologies.
+            other_rotation, other_position = denormalize(target)
+            assert torch.allclose(other_rotation, rotation, atol=1e-6)
+            assert torch.allclose(other_position, position, atol=1e-5)
+
+    def test_a_retarget_keeps_the_heading_of_banks_with_different_root_statistics(self, monkeypatch):
+        """
+        The diagnosis's counterfactual on synthetic data: two banks whose subjects face and stand differently.
+        Decoding a window's root rows onto the other bank keeps its heading and its position over height; with the
+        per-bank statistics the root rows had before, it took the other bank's heading.
+        """
+        def bank_clips(scale, heading, place, seed):
+            generator = torch.Generator().manual_seed(seed)
+            clips = []
+            for _ in range(2):
+                yaw = heading + 0.3 * torch.randn(130, generator=generator)
+                rotations = F.normalize(torch.randn(130, len(AMASS_PARENTS), 4, generator=generator), dim=-1)
+                rotations[:, 0] = torch.stack([torch.cos(yaw / 2), 0 * yaw, torch.sin(yaw / 2), 0 * yaw], dim=-1)
+                offsets = scale * 0.1 * torch.ones(len(AMASS_PARENTS), 3)
+                offsets[0] = 0.0
+                root = torch.tensor(place) + 0.2 * torch.randn(130, 3, generator=generator)
+                clips.append(MotionData(offsets=offsets, joint_rotations=rotations, fps=30.0, root_position=root))
+            return clips
+
+        collection = MotionCollection(
+            topology=SkeletonTopology(parents=torch.tensor(AMASS_PARENTS)),
+            motions=bank_clips(1.0, 0.0, [2.0, 0.9, 0.0], seed=0) + bank_clips(1.2, math.pi / 2, [-1.0, 1.1, 3.0], seed=1),
+        )
+        monkeypatch.setitem(Source.COLLECTIONS, "facing", lambda: collection)
+        monkeypatch.setattr("motion_retargeting.methods.dmp.data.build_adapter", Source)
+        train, _ = build_dmp_splits({"sources": ["facing"], "params": {"holdout_percent": 0}})
+        skeleton = train.skeletons[0]
+        heights = skeleton_height(skeleton.offsets, skeleton.parents.tolist())
+
+        def heading(rotation):
+            forward = quat_apply(F.normalize(rotation, dim=-1), torch.tensor([1.0, 0.0, 0.0]).expand(*rotation.shape[:-1], 3))
+            return torch.atan2(-forward[..., 2], forward[..., 0])
+
+        def angle(a, b):
+            return torch.remainder(a - b + math.pi, 2 * math.pi) - math.pi
+
+        window = skeleton.motion[skeleton.bank_ids == 0][0]  # Bank 0's subject, facing +X.
+        normalized = (window - skeleton.mean[0]) / skeleton.std[0]
+        retargeted = normalized * skeleton.std[1] + skeleton.mean[1]  # The same root rows, onto bank 1.
+        assert angle(heading(retargeted[:, -2]), heading(window[:, -2])).abs().max() < 1e-4
+        assert torch.allclose(retargeted[:, -1, :3] / heights[1], window[:, -1, :3] / heights[0], atol=1e-5)
+
+        # With per-bank statistics on the root rows, the retarget faces like bank 1's subject instead.
+        mean, std = fit_statistics(skeleton.motion, skeleton.bank_ids, skeleton.num_banks)
+        before = ((window - mean[0]) / std[0]) * std[1] + mean[1]
+        assert angle(heading(before[:, -2]), heading(window[:, -2])).abs().mean() > math.pi / 4
 
     def test_every_batch_is_of_one_topology_and_every_window_in_one_batch(self, monkeypatch):
         monkeypatch.setattr("motion_retargeting.methods.dmp.data.build_adapter", Source)

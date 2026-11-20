@@ -51,10 +51,12 @@ skeleton-agnostic, but its normalization is per skeleton bank, so a skeleton mus
 primitive graph, and statistics are never computed from the retargeted data: only the checkpoint's own trained
 statistics are used.
   - A trained bank (same topology and offsets) uses its own statistics.
-  - An untrained bank of a trained topology uses that topology's trained statistics, pooled over its banks row by
-    row.
-  - An untrained topology has a different number of rows, so its statistics are pooled by row type over every
-    trained bank of every topology: all edge rows together, the global rotation row, and the global position row.
+  - Every bank's two global rows use the checkpoint's shared statistics (see `dmp.data`): the global rotation's
+    as they are, and the global position's, which are in skeleton heights, times the bank's own skeleton height.
+  - The edge rows of an untrained bank of a trained topology use that topology's trained statistics, pooled over
+    its banks row by row.
+  - An untrained topology has a different number of edge rows, so they all use the edge rows of every trained
+    bank of every topology, pooled together.
 A pooled mean is the mean of the banks' means, and a pooled std the std of that equal-weight mixture of banks; a
 std below the training pipeline's minimum is left unscaled, as in training. A notice names every source or target
 outside the checkpoint's training data.
@@ -89,7 +91,7 @@ from motion_retargeting.methods.dmp.data import (
     MIN_STD, DMPDataConfig, DMPDataset, build_dmp_splits, resample_indices, to_rows,
 )
 from motion_retargeting.methods.dmp.graph import skeleton_graph
-from motion_retargeting.methods.dmp.kinematics import world_positions
+from motion_retargeting.methods.dmp.kinematics import skeleton_height, world_positions
 from motion_retargeting.methods.dmp.method import DMPMethod
 
 # DMP's offsets and FK positions are in metres (`config.SkeletonSpec`).
@@ -197,27 +199,37 @@ def pool(means: torch.Tensor, stds: torch.Tensor, dim: int) -> Tuple[torch.Tenso
     return mean, torch.where(std < MIN_STD, torch.ones_like(std), std)
 
 
-def pooled_statistics(spec: DomainSpec, parents: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
+def pooled_statistics(spec: DomainSpec, parents: torch.Tensor, offsets: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
     """
-    Statistics [J + 1, 4] each for an untrained bank of topology `parents`, from the checkpoint's trained statistics
-    only: its topology's banks pooled row by row when the checkpoint has the topology, otherwise every trained
-    bank pooled by row type (the edge rows together, the global rotation row, the global position row).
+    Statistics [J + 1, 4] each for an untrained bank of topology `parents` and `offsets` [J, 3], from the checkpoint's
+    trained statistics only. The edge rows: its topology's banks pooled row by row when the checkpoint has the
+    topology, otherwise the edge rows of every trained bank pooled together. The two global rows: the checkpoint's
+    shared ones, the position's times this bank's skeleton height.
     """
+    trained = spec.skeletons[0]
+    trained_height = skeleton_height(trained.offsets[:1].cpu(), trained.parents.tolist())[0]
+    rotation_mean, rotation_std = trained.mean[0, -2].cpu(), trained.std[0, -2].cpu()
+    position_mean = trained.mean[0, -1].cpu() / trained_height
+    position_std = trained.std[0, -1].cpu() / trained_height
+    # A channel left unscaled (std 1) is left unscaled on every bank.
+    unscaled = trained.std[0, -1].cpu() == 1.0
+
     for skeleton in spec.skeletons:
         if torch.equal(skeleton.parents.cpu(), parents.cpu()):
-            return pool(skeleton.mean.cpu(), skeleton.std.cpu(), dim=0)
-
-    rows = []
-    for take in (lambda x: x[:, :-2].reshape(-1, 4), lambda x: x[:, -2], lambda x: x[:, -1]):
-        rows.append(pool(
-            torch.cat([take(skeleton.mean.cpu()) for skeleton in spec.skeletons]),
-            torch.cat([take(skeleton.std.cpu()) for skeleton in spec.skeletons]),
+            edge_mean, edge_std = pool(skeleton.mean[:, :-2].cpu(), skeleton.std[:, :-2].cpu(), dim=0)
+            break
+    else:
+        edge_mean, edge_std = pool(
+            torch.cat([skeleton.mean[:, :-2].reshape(-1, 4).cpu() for skeleton in spec.skeletons]),
+            torch.cat([skeleton.std[:, :-2].reshape(-1, 4).cpu() for skeleton in spec.skeletons]),
             dim=0,
-        ))
-    (edge_mean, edge_std), (rotation_mean, rotation_std), (position_mean, position_std) = rows
-    num_edges = parents.shape[0] - 1
-    mean = torch.cat([edge_mean.expand(num_edges, 4), rotation_mean[None], position_mean[None]])
-    std = torch.cat([edge_std.expand(num_edges, 4), rotation_std[None], position_std[None]])
+        )
+        edge_mean, edge_std = edge_mean.expand(parents.shape[0] - 1, 4), edge_std.expand(parents.shape[0] - 1, 4)
+
+    height = skeleton_height(offsets[None].cpu(), parents.tolist())[0]
+    position_std = torch.where(unscaled, torch.ones_like(position_std), position_std * height)
+    mean = torch.cat([edge_mean, rotation_mean[None], (position_mean * height)[None]])
+    std = torch.cat([edge_std, rotation_std[None], position_std[None]])
     return mean, std
 
 
@@ -238,7 +250,7 @@ def untrained_bank(spec: DomainSpec, source: str, collection: MotionCollection, 
     check_primitive(spec, source, parents)
     distinct = distinct_offsets(collection)
     index = next(k for k, other in enumerate(distinct) if torch.equal(other, offsets))
-    mean, std = pooled_statistics(spec, parents)
+    mean, std = pooled_statistics(spec, parents, offsets)
     return Bank(source=source, parents=parents, offsets=offsets, mean=mean, std=std, bank_id=-1, bank_index=index)
 
 

@@ -49,8 +49,11 @@ reads `data/raw/lafan1`; link it to a `LAFAN1` directory if that is where the cl
 `data/processed/<source>.pt`, so delete a source's cache after its adapter changes.
 
 The domain is made of the skeleton banks of every source. A skeleton bank is the set of clips whose offsets are exactly
-equal, and each bank gets its own normalization statistics, fit on its training windows alone after the holdout is
-split off (each bank keeps at least one training window). Sources of different skeleton topologies may be listed together
+equal, and each bank gets its own normalization statistics for the joint (edge) rows, fit on its training windows alone
+after the holdout is split off (each bank keeps at least one training window). The two root rows, the global rotation
+and the global position, share one set of statistics fit on every training window of the domain, the position measured
+in skeleton heights, so a root decoded onto another bank keeps its heading and its position relative to the skeleton's
+size. Sources of different skeleton topologies may be listed together
 as long as every topology pools onto the same primitive graph; otherwise the method refuses the config with an error.
 Each batch holds windows of one topology, and every topology's windows are seen once per epoch, so a source contributes
 in proportion to its windows. With `balance_sources: true` every source instead supplies as many training windows per

@@ -18,6 +18,7 @@ from motion_retargeting.data.representations.motion import MotionCollection, Mot
 from motion_retargeting.data.representations.skeleton import SkeletonTopology
 from motion_retargeting.methods.dmp.config import DMPConfig, DMPModelConfig, DomainSpec
 from motion_retargeting.methods.dmp.data import build_dmp_splits
+from motion_retargeting.methods.dmp.kinematics import skeleton_height
 from motion_retargeting.methods.dmp.method import DMPMethod
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -204,28 +205,27 @@ def test_a_source_and_target_outside_the_checkpoint_use_only_its_trained_statist
         check(folder / f"01_retargeted_{target}.npz", "retargeted", target, source, target)
     assert int(np.load(tmp_path / "out" / "bandai_to_cmu" / "00_original_bandai.npz")["bank_id"]) == -1
 
-    # Bandai's statistics: the checkpoint's, pooled by row type over every trained bank.
+    # Bandai's statistics: the checkpoint's. Its edge rows pool every trained bank's edge rows; its global rows are
+    # the checkpoint's shared ones, the position's in skeleton heights times bandai's own height.
     train, _ = build_dmp_splits(yaml.safe_load(setup[1].read_text())["dataset"])
     spec = DomainSpec.from_dataset(train)
-    means = [s.mean for s in spec.skeletons]
-    stds = [s.std for s in spec.skeletons]
+    means = torch.cat([s.mean[:, :-2].reshape(-1, 4) for s in spec.skeletons])
+    stds = torch.cat([s.std[:, :-2].reshape(-1, 4) for s in spec.skeletons])
+    edge_mean = means.mean(0)
+    edge_std = ((stds ** 2 + means ** 2).mean(0) - edge_mean ** 2).clamp_min(0).sqrt()
+    first = spec.skeletons[0]
+    first_height = skeleton_height(first.offsets[:1], first.parents.tolist())[0]
 
-    def pooled(take):
-        mean = torch.cat([take(m) for m in means])
-        second = torch.cat([take(s) ** 2 + take(m) ** 2 for m, s in zip(means, stds)])
-        std = (second.mean(0) - mean.mean(0) ** 2).clamp_min(0).sqrt()
-        return mean.mean(0), std
-
-    edge, rotation, position = (pooled(lambda x: x[:, :-2].reshape(-1, 4)), pooled(lambda x: x[:, -2]),
-                                pooled(lambda x: x[:, -1]))
     bandai = [bank for bank in banks if bank.source == "bandai"]
     assert len(bandai) == 2 and all(bank.bank_id == -1 for bank in bandai)
     for bank in bandai:
-        assert torch.allclose(bank.mean[:-2], edge[0].expand_as(bank.mean[:-2]))
-        assert torch.allclose(bank.mean[-2], rotation[0]) and torch.allclose(bank.mean[-1], position[0])
-        expected_std = torch.cat([edge[1].expand(bank.std.shape[0] - 2, 4), rotation[1][None], position[1][None]])
-        expected_std = torch.where(expected_std < script.MIN_STD, torch.ones_like(expected_std), expected_std)
-        assert torch.allclose(bank.std, expected_std, atol=1e-5)
+        height = skeleton_height(bank.offsets[None], bank.parents.tolist())[0]
+        assert torch.allclose(bank.mean[:-2], edge_mean.expand_as(bank.mean[:-2]))
+        assert torch.allclose(bank.std[:-2], edge_std.expand_as(bank.std[:-2]), atol=1e-5)
+        assert torch.equal(bank.mean[-2], first.mean[0, -2]) and torch.equal(bank.std[-2], first.std[0, -2])
+        assert torch.allclose(bank.mean[-1], first.mean[0, -1] / first_height * height)
+        assert torch.allclose(bank.std[-1, :3], first.std[0, -1, :3] / first_height * height)
+        assert bank.std[-1, 3] == 1.0
     # The target bank is the second distinct bandai skeleton (scale 1.5); cmu's clip 0 is a trained bank.
     assert torch.equal(bandai[1].offsets, Source("bandai").collection.motions[2].offsets)
     cmu = [bank for bank in banks if bank.source == "cmu"]

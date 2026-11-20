@@ -6,8 +6,13 @@ Row e is edge e and carries the local rotation of the joint it ends at, joint e 
 the global rotation, which is the root joint's, and the global position, the root's XYZ with a zero fourth
 channel. A skeleton of J joints so has J + 1 rows of 4 channels, whatever J is.
 
-A "skeleton bank" is the set of clips whose offsets are exactly equal. Each bank has its own statistics:
-its windows are split into train and holdout first, and the statistics are fit on its training windows alone.
+A "skeleton bank" is the set of clips whose offsets are exactly equal. Each bank has its own statistics for the
+edge rows: its windows are split into train and holdout first, and the statistics are fit on its training windows
+alone. The two global rows share one set of statistics across every bank of the domain (`share_root_statistics`),
+fit on all training windows, with the global position measured in skeleton heights: a bank's position-row mean and
+std are the shared ones times its own height. So normalizing divides the root position by the source bank's height,
+and denormalizing onto another bank multiplies it by the target's, while the root rotation means the same on every
+bank.
 
 All data sources form one motion domain (`DMPDataset`): the banks of every skeleton topology among them. A batch
 stacks windows of one topology, since topologies differ in their number of rows (`SkeletonBatchSampler`).
@@ -28,6 +33,8 @@ from torch.utils.data import Dataset, Sampler
 
 from motion_retargeting.data.adapters.factory import build_adapter
 from motion_retargeting.data.representations.motion import MotionCollection
+
+from .kinematics import skeleton_height
 
 # A channel whose std falls below this is left unscaled (std 1).
 MIN_STD = 1e-5
@@ -236,6 +243,30 @@ def split_holdout(dataset: DMPMotionDataset, holdout_percent: int = 5) -> Tuple[
     return train, holdout
 
 
+def share_root_statistics(datasets: List[DMPMotionDataset]) -> None:
+    """
+    Replaces, in place, the statistics of the two global rows of every bank of `datasets` (every topology's training
+    split) with one mean / std fit on all their windows and frames: the global rotation as it is, and the global
+    position over its bank's skeleton height. A bank's position-row mean and std are the shared ones times its
+    height; a channel whose shared std falls below `MIN_STD` is left unscaled (std 1), as in `fit_statistics`.
+    """
+    heights = [skeleton_height(dataset.offsets, dataset.parents.tolist()) for dataset in datasets]  # [K] each
+    rotation = torch.cat([dataset.motion[:, :, -2].reshape(-1, 4) for dataset in datasets])
+    position = torch.cat([
+        (dataset.motion[:, :, -1] / height[dataset.bank_ids][:, None, None]).reshape(-1, 4)
+        for dataset, height in zip(datasets, heights)
+    ])
+
+    rotation_std, position_std = rotation.std(dim=0), position.std(dim=0)
+    rotation_std = torch.where(rotation_std < MIN_STD, torch.ones_like(rotation_std), rotation_std)
+    position_unscaled = position_std < MIN_STD
+    for dataset, height in zip(datasets, heights):
+        dataset.mean[:, -2] = rotation.mean(dim=0)
+        dataset.std[:, -2] = rotation_std
+        dataset.mean[:, -1] = position.mean(dim=0) * height[:, None]
+        dataset.std[:, -1] = torch.where(position_unscaled, torch.ones_like(position_std), position_std * height[:, None])
+
+
 class DMPDataset(Dataset):
     """
     The one motion domain: the windows of every skeleton topology (`skeletons`, one `DMPMotionDataset` each), with
@@ -419,6 +450,8 @@ def build_dmp_splits(dataset_cfg: Dict[str, Any]) -> Tuple[DMPDataset, DMPDatase
         train, holdout = split_holdout(dataset, config.holdout_percent)
         train_datasets.append(train)
         holdout_datasets.append(holdout)
+    # The holdout shares the training split's statistics, so it gets the shared root rows too.
+    share_root_statistics(train_datasets)
 
     if not config.balance_sources:
         return DMPDataset(train_datasets, sources), DMPDataset(holdout_datasets, sources)
