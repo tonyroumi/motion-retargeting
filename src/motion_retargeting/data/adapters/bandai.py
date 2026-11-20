@@ -10,6 +10,8 @@ rotation is an upright character):
   - `Hips` is authored with its local X axis along the spine. That fixed rotation is
     moved out of the root's rotation and into its children, which leaves every world
     joint position unchanged.
+  - The upright `Hips` then faces +Z; the whole body frame is turned to face +X (see
+    `zforward_to_xforward_body`), again leaving every world joint position unchanged.
 """
 
 from __future__ import annotations
@@ -23,7 +25,7 @@ from motion_retargeting.data.representations.motion import MotionData
 from motion_retargeting.kinematics.quaternions import quat_apply, quat_conjugate, quat_mul
 
 from .base import MotionSourceAdapter
-from .cmu import zforward_to_xforward_quaternion, zforward_to_xforward_vector
+from .cmu import zforward_to_xforward_body, zforward_to_xforward_quaternion, zforward_to_xforward_vector
 
 
 CENTIMETERS_TO_METERS = 0.01
@@ -68,6 +70,7 @@ class BANDAIAdapter(MotionSourceAdapter):
             joint_rotations, offsets = uprighten_root(joint_rotations, offsets, parents)
 
             joint_rotations[:, 0] = zforward_to_xforward_quaternion(joint_rotations[:, 0])
+            joint_rotations, offsets = zforward_to_xforward_body(joint_rotations, offsets)
 
             motion = self._construct_motion(
                 parents=parents,

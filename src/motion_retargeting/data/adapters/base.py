@@ -66,7 +66,8 @@ class MotionSourceAdapter(ABC):
         joint_names: Optional[List[str]] = None,
     ) -> MotionData:
         """
-        Build one clip's MotionData from its canonical (Y-up) data.
+        Build one clip's MotionData from its canonical data: +Y up, right-handed, and a root whose
+        local +X is the character's forward (+Z its right), so an identity root is upright facing +X.
 
         parents:         [J], root first with parent -1
         offsets:         [J, 3] parent-relative rest-pose offsets in meters (root offset zero)

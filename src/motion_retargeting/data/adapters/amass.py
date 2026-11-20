@@ -18,6 +18,8 @@ from motion_retargeting.config.paths import PATHS
 from motion_retargeting.data.adapters.base import MotionSourceAdapter
 from motion_retargeting.kinematics.quaternions import quat_mul
 
+from .cmu import zforward_to_xforward_body
+
 class AMASSAdapter(MotionSourceAdapter):
     NUM_JOINTS = 22  # Number of body joints (excluding fingers)
 
@@ -72,6 +74,9 @@ class AMASSAdapter(MotionSourceAdapter):
             root_rotation_yup = zup_to_yup_quaternion(root_rotation)
             joint_rotations = quat_rotations[:, :self.NUM_JOINTS] # Remove the root and clip fingers
             joint_rotations[:, 0] = root_rotation_yup
+
+            # The SMPL body faces +Z in its own frame.
+            joint_rotations, offsets = zforward_to_xforward_body(joint_rotations, offsets)
 
             motion = self._construct_motion(
                 parents=parents,

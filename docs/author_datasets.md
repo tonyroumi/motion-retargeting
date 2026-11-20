@@ -59,9 +59,10 @@ axis there. LAFAN authors its hips with +X up the spine and +Y forward. The dog 
 adapter moves a fixed half turn out of the root and into its children, which leaves world joint positions unchanged.
 Afterwards both are +X forward, +Y up, +Z right, so both domains' canonical root velocity is +X when walking forward.
 
-**Mixamo root frame.** Mixamo is assumed to be world-aligned at identity with the character facing +Z, like AMASS and CMU;
-both Mixamo groups share that frame. This could not be checked without real Mixamo clips. The adapters warn if a clip's
-root +X is mostly vertical.
+**Mixamo root frame.** Mixamo is world-aligned at identity with the character facing +Z, like AMASS, CMU and BANDAI;
+both Mixamo groups share that frame (checked on the reference's Mixamo clips). Like those adapters, the Mixamo adapters
+turn the whole body frame +90 degrees about Y (`zforward_to_xforward_body`), which leaves world joint positions unchanged,
+so they too are +X forward, +Y up, +Z right. The adapters warn if a clip's root +X is mostly vertical.
 
 ## Differences from the reference, shared builder only
 

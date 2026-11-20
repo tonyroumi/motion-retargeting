@@ -10,6 +10,9 @@ import warnings
 from pathlib import Path
 from typing import List
 
+from motion_retargeting.data.representations.motion import MotionData
+
+from .cmu import zforward_to_xforward_body
 from .reference_bvh import ReferenceBVHAdapter
 
 
@@ -64,6 +67,12 @@ class MixamoAdapter(ReferenceBVHAdapter):
         if missing:
             warnings.warn(f"{self.dataset_name}: no BVHs for {', '.join(missing)}; loaded group is incomplete", stacklevel=2)
         return files
+
+    def _read_clip(self, path: Path) -> MotionData:
+        # Mixamo characters face +Z in their own frame; turn them to the canonical +X forward.
+        motion = super()._read_clip(path)
+        motion.joint_rotations, motion.offsets = zforward_to_xforward_body(motion.joint_rotations, motion.offsets)
+        return motion
 
 
 class MixamoGroupBAdapter(MixamoAdapter):

@@ -237,10 +237,10 @@ class TestBANDAIAdapter:
         # Root position composes both channels: raw (11, 0.9, 0.05) m, then (x, y, z) -> (z, y, -x).
         assert torch.allclose(motion.root_position[0], torch.tensor([0.05, 0.9, -0.11]), atol=1e-5)
 
-        # The hips were upright in the file (+90 degrees about Z), so the root only keeps the
-        # Z-forward -> X-forward world rotation (+90 degrees about Y).
-        half = math.sin(math.pi / 4)
-        assert torch.allclose(motion.joint_rotations[0, 0], torch.tensor([half, 0.0, half, 0.0]), atol=1e-5)
+        # The hips were upright and facing +Z in the file (+90 degrees about Z). The Z-forward ->
+        # X-forward world rotation turns the character to face +X, which the body frame's own
+        # turn to +X forward cancels: the root is the identity, upright and facing +X.
+        assert torch.allclose(motion.joint_rotations[0, 0], torch.tensor([1.0, 0.0, 0.0, 0.0]), atol=1e-5)
 
         # An upright character: the spine sits straight above the root, 20 cm up.
         fk = ForwardKinematics(collection.topology.parents, motion.offsets.expand(2, -1, -1))
