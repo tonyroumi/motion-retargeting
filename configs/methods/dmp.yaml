@@ -30,14 +30,14 @@ method:
     offset_encoder:
       block1:
         in_channels: 3
-        out_channels: 6
+        out_channels: 16
         offset_channels: 0
         kernel_size: 1
         time_scale: 1
 
       block2:
-        in_channels: 6
-        out_channels: 12
+        in_channels: 16
+        out_channels: 32
         offset_channels: 0
         kernel_size: 1
         time_scale: 1
@@ -46,28 +46,28 @@ method:
     motion_encoder:
       block1:
         in_channels: 4
-        out_channels: 8
+        out_channels: 32
         offset_channels: 3
         kernel_size: 15
         time_scale: 2
 
       block2:
-        in_channels: 8
-        out_channels: 16
-        offset_channels: 6
+        in_channels: 32
+        out_channels: 64
+        offset_channels: 16
         kernel_size: 15
         time_scale: 2
 
     motion_decoder:
       block1:
-        in_channels: 16
-        out_channels: 8
-        offset_channels: 6
+        in_channels: 64
+        out_channels: 32
+        offset_channels: 16
         kernel_size: 15
         time_scale: 2
 
       block2:
-        in_channels: 8
+        in_channels: 32
         out_channels: 4
         offset_channels: 3
         kernel_size: 15
