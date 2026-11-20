@@ -13,6 +13,10 @@ folder of their own that must not already hold either file:
 The GIF (skipped with --no-visualize) is drawn like DMP's training visualizations (`DMPMethod.visualize`): the
 source motion on the left and the retargeted motion on the right, in world positions, the right one shifted along
 X to start half a metre beyond the left one, at the motion's frame rate (30 when the config sets none).
+With --style presentation it is instead 02_presentation.mp4 (or .gif with --format gif), for a web page: a
+--size frame (1920x1080 by default) holding only a light grey ground grid under a fixed camera and the two
+skeletons walking in place side by side, labelled 'original' and 'retargeted'. The MP4 is H.264 (yuv420p,
+faststart) and needs ffmpeg on PATH or `pip install imageio-ffmpeg`.
 
 Each .npz (plain arrays, loadable with `numpy.load` without pickle) holds:
     positions          [T, J, 3]     world joint positions from DMP's FK, in metres. The root is placed at its
@@ -84,7 +88,7 @@ import yaml
 
 from motion_retargeting.data.adapters.factory import ADAPTERS, build_adapter
 from motion_retargeting.data.representations.motion import MotionCollection
-from motion_retargeting.data.visualization.visualize import visualize_motion
+from motion_retargeting.data.visualization.visualize import visualize_motion, visualize_presentation
 from motion_retargeting.kinematics.quaternions import quat_normalize
 from motion_retargeting.methods.dmp.config import DMPConfig, DMPModelConfig, DomainSpec
 from motion_retargeting.methods.dmp.data import (
@@ -129,6 +133,12 @@ def parse_args(argv=None) -> argparse.Namespace:
     parser.add_argument("--list-clips", metavar="SOURCE", help="Print the clips of a data source and exit")
     parser.add_argument("--target-bank", type=int, default=0, help="Skeleton bank of the target data source, among its own banks")
     parser.add_argument("--no-visualize", action="store_true", help="Skip the side-by-side GIF of every pair")
+    parser.add_argument("--style", choices=("default", "presentation"), default="default",
+                        help="'presentation': a 16:9 clip with only a grey ground grid and an 'original' / "
+                        "'retargeted' label beneath each subject, instead of the default plot GIF")
+    parser.add_argument("--size", default="1920x1080", help="Presentation frame size in pixels, WIDTHxHEIGHT")
+    parser.add_argument("--format", choices=("mp4", "gif"), default="mp4",
+                        help="Presentation file format (mp4 needs ffmpeg on PATH or the imageio-ffmpeg package)")
     parser.add_argument("--device", default="cpu")
     args = parser.parse_args(argv)
     if args.list_clips is None:
@@ -448,7 +458,8 @@ def main(argv=None) -> None:
         (source, target): (
             output_dir / f"{source}_to_{target}" / f"00_original_{source}.npz",
             output_dir / f"{source}_to_{target}" / f"01_retargeted_{target}.npz",
-            *([] if args.no_visualize else [output_dir / f"{source}_to_{target}" / "02_side_by_side.gif"]),
+            *([] if args.no_visualize else [output_dir / f"{source}_to_{target}" / (
+                "02_side_by_side.gif" if args.style == "default" else f"02_presentation.{args.format}")]),
         )
         for source, target in pairs
     }
@@ -517,7 +528,15 @@ def main(argv=None) -> None:
         if gif_path:
             if gif_path[0].exists():  # Never overwrite.
                 raise FileExistsError(f"Refusing to overwrite existing output: {gif_path[0]}")
-            save_side_by_side(gif_path[0], original, retargeted, fps)
+            if args.style == "default":
+                save_side_by_side(gif_path[0], original, retargeted, fps)
+            else:
+                width, height = (int(n) for n in args.size.lower().split("x"))
+                visualize_presentation(
+                    [(original["positions"], original["position_parents"]),
+                     (retargeted["positions"], retargeted["position_parents"])],
+                    ["original", "retargeted"], fps=fps, save_path=gif_path[0], size=(width, height),
+                )
 
 
 if __name__ == "__main__":
