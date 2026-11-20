@@ -5,6 +5,7 @@ from __future__ import annotations
 import math
 
 from .reference_bvh import ReferenceBVHAdapter
+from .utils import DOWN, FORWARD, LEFT, RIGHT, UP
 
 
 class LAFAN1Adapter(ReferenceBVHAdapter):
@@ -12,6 +13,17 @@ class LAFAN1Adapter(ReferenceBVHAdapter):
     # heading axis would point at the ceiling. This half turn about (1, 1, 0) swaps them to
     # +X forward, +Y up, +Z right, so that a character walking forward moves along canonical +X.
     root_rest = (0.0, math.sqrt(0.5), math.sqrt(0.5), 0.0)
+    # Its captures face +Z in the world, where the other sources face +X.
+    zforward_world = True
+    # Its joint frames are bone-aligned: the canonical rest pose is a T-pose, standing on straight legs.
+    rest_bones = {
+        "LeftLeg": DOWN, "LeftFoot": DOWN, "LeftToe": FORWARD,
+        "RightLeg": DOWN, "RightFoot": DOWN, "RightToe": FORWARD,
+        "Spine1": UP, "Spine2": UP, "Head": UP,
+        "LeftArm": LEFT, "LeftForeArm": LEFT, "LeftHand": LEFT,
+        "RightArm": RIGHT, "RightForeArm": RIGHT, "RightHand": RIGHT,
+    }
+    rest_branches = {"Spine2": ("Neck", "LeftShoulder", "RightShoulder")}
     joint_names = [
         "Hips", "LeftUpLeg", "LeftLeg", "LeftFoot", "LeftToe",
         "RightUpLeg", "RightLeg", "RightFoot", "RightToe",

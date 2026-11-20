@@ -6,6 +6,8 @@ dataset:
   sources:
     - amass
     - cmu
+    - bandai
+    - lafan1
   params:
     sequence_length: 64
     stride: 32

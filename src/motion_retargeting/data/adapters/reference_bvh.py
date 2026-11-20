@@ -16,6 +16,8 @@ from motion_retargeting.kinematics.quaternions import quat_apply, quat_conjugate
 
 from .base import MotionSourceAdapter
 from .bandai import flatten_hierarchy, keyframe_positions, rest_offsets
+from .cmu import zforward_to_xforward_quaternion, zforward_to_xforward_vector
+from .utils import canonical_rest
 
 
 class ReferenceBVHAdapter(MotionSourceAdapter):
@@ -28,11 +30,18 @@ class ReferenceBVHAdapter(MotionSourceAdapter):
     The builder reads heading from the root's local +X, so an identity root must be an
     upright character whose +X stays horizontal. `root_rest` is the fixed rotation that
     moves a file's root frame there; see `rebase_root`.
+
+    A file whose world has its characters facing +Z (`zforward_world`) is turned to face +X like the
+    other sources. With `rest_bones` and `rest_branches`, the skeleton is re-expressed in the canonical
+    rest pose; see `canonical_rest`.
     """
 
     joint_names: List[str]
     body_names: Dict[int, List[str]]
     root_rest: Optional[Tuple[float, float, float, float]] = None
+    zforward_world: bool = False
+    rest_bones: Optional[Dict[str, Tuple[float, float, float]]] = None
+    rest_branches: Optional[Dict[str, Tuple[str, str, str]]] = None
 
     def _files(self) -> List[Path]:
         files = sorted(self.raw_dir.rglob("*.bvh"))
@@ -92,6 +101,13 @@ class ReferenceBVHAdapter(MotionSourceAdapter):
         )
         if self.root_rest is not None:
             rotations, offsets = rebase_root(rotations, offsets, parents, self.root_rest)
+        if self.zforward_world:
+            rotations[:, 0] = zforward_to_xforward_quaternion(rotations[:, 0])
+            root_position = zforward_to_xforward_vector(root_position)
+        if self.rest_bones is not None:
+            rotations, offsets = canonical_rest(
+                parents, self.joint_names, offsets, rotations, self.rest_bones, self.rest_branches
+            )
 
         # A real heading axis stays horizontal; a file authored in another frame would feed
         # the builder near-vertical noise here (crawling clips dip low, so this only warns).

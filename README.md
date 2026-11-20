@@ -33,12 +33,19 @@ dataset:
   sources:
     - amass
     - cmu
+    - bandai
+    - lafan1
   params:
     sequence_length: 64
     stride: 32
     target_fps: 30
     holdout_percent: 5
 ```
+
+Every source gives its skeletons one convention: offsets in metres that stand the skeleton upright in a T-pose
+(+Y up, facing +X, +Z its right) at identity rotations, and a world where the character faces +X. The `lafan1` adapter
+reads `data/raw/lafan1`; link it to a `LAFAN1` directory if that is where the clips are. Adapters cache to
+`data/processed/<source>.pt`, so delete a source's cache after its adapter changes.
 
 The domain is made of the skeleton banks of every source. A skeleton bank is the set of clips whose offsets are exactly
 equal, and each bank gets its own normalization statistics, fit on its training windows alone after the holdout is

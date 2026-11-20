@@ -19,15 +19,19 @@ from motion_retargeting.methods.dmp.graph import (
     skeleton_graph,
 )
 
-# The AMASS and CMU skeletons of configs/methods/dmp.yaml, then two Mixamo skeletons with odd chains.
+# The AMASS, CMU, BANDAI and LAFAN1 skeletons of configs/methods/dmp.yaml, then two Mixamo skeletons with odd chains.
 AMASS_PARENTS = [-1, 0, 0, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 9, 9, 12, 13, 14, 16, 17, 18, 19]
 CMU_PARENTS = [-1, 0, 1, 2, 3, 0, 5, 6, 7, 0, 9, 10, 11, 12, 13, 14, 11, 16, 17, 18, 11, 20, 21, 22]
+BANDAI_PARENTS = [-1, 0, 1, 2, 3, 0, 5, 6, 7, 0, 9, 10, 11, 10, 13, 14, 15, 10, 17, 18, 19]
+LAFAN1_PARENTS = [-1, 0, 1, 2, 3, 0, 5, 6, 7, 0, 9, 10, 11, 12, 11, 14, 15, 16, 11, 18, 19, 20]
 MIXAMO_A_PARENTS = [-1, 0, 1, 2, 3, 0, 5, 6, 7, 0, 9, 10, 11, 12, 13, 12, 15, 16, 17, 12, 19, 20, 21]
 MIXAMO_B_PARENTS = [-1, 0, 1, 2, 3, 4, 0, 6, 7, 8, 9, 0, 11, 12, 13, 14, 15, 16, 14, 18, 19, 20, 21, 14, 23, 24, 25, 26]
 
 SKELETONS = {
     "amass": AMASS_PARENTS,
     "cmu": CMU_PARENTS,
+    "bandai": BANDAI_PARENTS,
+    "lafan1": LAFAN1_PARENTS,
     "mixamo_a": MIXAMO_A_PARENTS,
     "mixamo_b": MIXAMO_B_PARENTS,
 }

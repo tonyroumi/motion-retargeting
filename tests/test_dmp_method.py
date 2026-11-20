@@ -40,9 +40,11 @@ ROOT = Path(__file__).resolve().parents[1]
 TRAIN_SCRIPT = ROOT / "scripts" / "train.py"
 DMP_CONFIG = ROOT / "configs" / "methods" / "dmp.yaml"
 
-# The AMASS and CMU skeletons of the data sources in configs/methods/dmp.yaml.
+# The skeletons of the data sources in configs/methods/dmp.yaml: AMASS, CMU, BANDAI and LAFAN1.
 AMASS_PARENTS = [-1, 0, 0, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 9, 9, 12, 13, 14, 16, 17, 18, 19]
 CMU_PARENTS = [-1, 0, 1, 2, 3, 0, 5, 6, 7, 0, 9, 10, 11, 12, 13, 14, 11, 16, 17, 18, 11, 20, 21, 22]
+BANDAI_PARENTS = [-1, 0, 1, 2, 3, 0, 5, 6, 7, 0, 9, 10, 11, 10, 13, 14, 15, 10, 17, 18, 19]
+LAFAN1_PARENTS = [-1, 0, 1, 2, 3, 0, 5, 6, 7, 0, 9, 10, 11, 12, 11, 14, 15, 16, 11, 18, 19, 20]
 
 NETWORKS = ("offset_encoder", "motion_encoder", "decoder", "discriminator")
 GENERATOR_TERMS = ("reconstruction", "position", "root_position", "latent_consistency", "end_effector", "adversarial")
@@ -106,6 +108,8 @@ class Source:
     COLLECTIONS = {
         "amass": lambda: collection_for(AMASS_PARENTS),
         "cmu": lambda: collection_for(CMU_PARENTS),
+        "bandai": lambda: collection_for(BANDAI_PARENTS),
+        "lafan1": lambda: collection_for(LAFAN1_PARENTS),
         # Another source of AMASS's topology, on two skeletons of its own.
         "amass_tall": lambda: collection_for(AMASS_PARENTS, scales=(2.0, 2.5)),
     }
@@ -272,7 +276,7 @@ class TestConfig:
         dataset = yaml.safe_load(DMP_CONFIG.read_text())["dataset"]
 
         assert set(dataset) == {"sources", "params"}
-        assert dataset["sources"] == ["amass", "cmu"]
+        assert dataset["sources"] == ["amass", "cmu", "bandai", "lafan1"]
         assert DMPDataConfig(**dataset["params"]) == DMPDataConfig()
 
     def test_offset_channels_are_the_offset_encoders_channels_at_each_blocks_stage(self):
@@ -672,9 +676,11 @@ class TestRegistration:
         assert type(method) is DMPMethod and type(method.model) is DMPModel
         assert method.model_cfg == DMPModelConfig()
         assert isinstance(method.cfg, DMPConfig) and method.cfg.position_lambda == 100.0
-        # One domain of both sources' banks.
-        assert [skeleton.parents.tolist() for skeleton in method.domain_spec.skeletons] == [AMASS_PARENTS, CMU_PARENTS]
-        assert method.domain_spec.num_banks == 4
+        # One domain of every source's banks, all four skeletons on one primitive graph.
+        assert [skeleton.parents.tolist() for skeleton in method.domain_spec.skeletons] == [
+            AMASS_PARENTS, CMU_PARENTS, BANDAI_PARENTS, LAFAN1_PARENTS,
+        ]
+        assert method.domain_spec.num_banks == 8
         assert method.model.discriminator.max_joints == len(CMU_PARENTS)
 
         # Its loaders batch one topology at a time, and a batch trains.

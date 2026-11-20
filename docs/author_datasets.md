@@ -51,6 +51,14 @@ lists it with the other sources, with an error.**
 axis there. LAFAN authors its hips with +X up the spine and +Y forward. The dog has +Y up and +X pointing at its tail. Each
 adapter moves a fixed half turn out of the root and into its children, which leaves world joint positions unchanged.
 Afterwards both are +X forward, +Y up, +Z right, so both sources' canonical root velocity is +X when walking forward.
+LAFAN1's captures also face +Z in the world (every clip starts out facing it), so its adapter turns the whole world +90
+degrees about Y to face +X like AMASS, CMU and BANDAI.
+
+**LAFAN1 rest pose.** LAFAN1's joint frames are bone-aligned, so its offsets alone lie along one axis rather than
+standing. The adapter re-expresses the skeleton in the canonical rest pose (`canonical_rest` in `adapters/utils.py`):
+at identity rotations it stands upright in a T-pose facing +X, like AMASS and CMU. Each joint's frame changes by a fixed
+rotation, compensated in its rotations, so world joint positions are unchanged. The BANDAI adapter does the same. The dog
+keeps its authored offsets.
 
 **Mixamo root frame.** Mixamo is world-aligned at identity with the character facing +Z, like AMASS, CMU and BANDAI;
 both Mixamo groups share that frame (checked on the reference's Mixamo clips). Like those adapters, the Mixamo adapters

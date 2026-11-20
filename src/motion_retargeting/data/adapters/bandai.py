@@ -7,17 +7,22 @@ convention of the other adapters (joint 0 is the moving root, and an identity ro
 rotation is an upright character):
   - The BVH root `joint_Root` is a rotation-free ground anchor. It is dropped; `Hips`
     becomes the root, with its world position as the root position.
+  - `Hips` lists its spine before its legs. Its children are read legs first, the order of the other
+    sources, so that BANDAI's chains, and so DMP's primitive graph, come in the same order as theirs.
   - `Hips` is authored with its local X axis along the spine. That fixed rotation is
     moved out of the root's rotation and into its children, which leaves every world
     joint position unchanged.
   - The upright `Hips` then faces +Z; the whole body frame is turned to face +X (see
     `zforward_to_xforward_body`), again leaving every world joint position unchanged.
+  - The joint frames are bone-aligned, so the offsets alone are no standing figure. The skeleton is
+    re-expressed in the canonical rest pose (see `canonical_rest`), upright and facing +X like AMASS and
+    CMU, once more leaving every world joint position unchanged.
 """
 
 from __future__ import annotations
 
 import math
-from typing import List, Tuple
+from typing import Callable, List, Optional, Tuple
 
 import torch
 
@@ -26,12 +31,23 @@ from motion_retargeting.kinematics.quaternions import quat_apply, quat_conjugate
 
 from .base import MotionSourceAdapter
 from .cmu import zforward_to_xforward_body, zforward_to_xforward_quaternion, zforward_to_xforward_vector
+from .utils import DOWN, FORWARD, LEFT, RIGHT, UP, canonical_rest
 
 
 CENTIMETERS_TO_METERS = 0.01
 
 # Rotation of an upright `Hips` joint (+90 degrees about Z), in (w, x, y, z).
 HIPS_UPRIGHT = (math.cos(math.pi / 4), 0.0, 0.0, math.sin(math.pi / 4))
+
+# The canonical rest pose (see `canonical_rest`): a T-pose, standing on straight legs.
+REST_BONES = {
+    "Chest": UP, "Head": UP,
+    "UpperArm_L": LEFT, "LowerArm_L": LEFT, "Hand_L": LEFT,
+    "UpperArm_R": RIGHT, "LowerArm_R": RIGHT, "Hand_R": RIGHT,
+    "LowerLeg_L": DOWN, "Foot_L": DOWN, "Toes_L": FORWARD,
+    "LowerLeg_R": DOWN, "Foot_R": DOWN, "Toes_R": FORWARD,
+}
+REST_BRANCHES = {"Chest": ("Neck", "Shoulder_L", "Shoulder_R")}
 
 
 class BANDAIAdapter(MotionSourceAdapter):
@@ -52,7 +68,7 @@ class BANDAIAdapter(MotionSourceAdapter):
         for bvh_file in tqdm(files, desc="Extracting BANDAI Data"):
             data = bvhio.readAsBvh(str(bvh_file))
 
-            joints, parents = flatten_hierarchy(data.Root.Children[0])
+            joints, parents = flatten_hierarchy(data.Root.Children[0], child_order=lambda joint: joint.Name == "Spine")
 
             offsets = rest_offsets(joints)
 
@@ -72,13 +88,18 @@ class BANDAIAdapter(MotionSourceAdapter):
             joint_rotations[:, 0] = zforward_to_xforward_quaternion(joint_rotations[:, 0])
             joint_rotations, offsets = zforward_to_xforward_body(joint_rotations, offsets)
 
+            joint_names = [joint.Name for joint in joints]
+            joint_rotations, offsets = canonical_rest(
+                parents, joint_names, offsets, joint_rotations, REST_BONES, REST_BRANCHES
+            )
+
             motion = self._construct_motion(
                 parents=parents,
                 offsets=offsets,
                 joint_rotations=joint_rotations,
                 root_position=zforward_to_xforward_vector(root_position),
                 fps=float(round(1.0 / data.FrameTime)),  # FrameTime is a rounded 0.0333333
-                joint_names=[joint.Name for joint in joints],
+                joint_names=joint_names,
             )
 
             motions.append(motion)
@@ -86,8 +107,11 @@ class BANDAIAdapter(MotionSourceAdapter):
         return motions
 
 
-def flatten_hierarchy(root) -> Tuple[list, List[int]]:
-    """ The joints below (and including) a bvhio `root`, depth-first, with their parent indices. """
+def flatten_hierarchy(root, child_order: Optional[Callable] = None) -> Tuple[list, List[int]]:
+    """
+    The joints below (and including) a bvhio `root`, depth-first, with their parent indices. A joint's
+    children come in file order, or sorted (stably) by `child_order` when given.
+    """
     joints: list = []
     parents: List[int] = []
 
@@ -96,7 +120,7 @@ def flatten_hierarchy(root) -> Tuple[list, List[int]]:
         parents.append(parent)
 
         index = len(joints) - 1
-        for child in joint.Children:
+        for child in sorted(joint.Children, key=child_order) if child_order else joint.Children:
             visit(child, index)
 
     visit(root, -1)
