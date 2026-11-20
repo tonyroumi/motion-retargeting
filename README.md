@@ -52,7 +52,8 @@ in proportion to its windows.
 Every sample is reconstructed on its own bank and retargeted onto a bank drawn uniformly from all banks of the domain,
 its own topology's included. The generator's terms are `reconstruction`, `position`, `root_position`,
 `latent_consistency`, `end_effector` and `adversarial`; the discriminator's is `discriminator`, the batch's real motion
-against its retargets. An update whose loss is not finite is skipped with a warning. Validation logs `val/*`
+against its retargets mixed with past ones from a replay buffer of every skeleton's fakes (`replay_buffer_size`, 50;
+0 turns it off). The generator's adversarial term reads only the current retargets. An update whose loss is not finite is skipped with a warning. Validation logs `val/*`
 diagnostics, none of which is paired retarget accuracy: there is no paired ground truth.
 
 Checkpoints record each skeleton topology with its banks' offsets and normalization statistics. Loading refuses a

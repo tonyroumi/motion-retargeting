@@ -14,6 +14,7 @@ import torch.nn.functional as F
 
 from motion_retargeting.data.visualization.visualize import visualize_motion
 from motion_retargeting.methods.base import RetargetingMethod
+from motion_retargeting.resources.replay_buffer import ReplayBuffer
 
 from .config import DMPConfig, DMPModelConfig, DomainSpec
 from .graph import skeleton_graph
@@ -95,6 +96,9 @@ class DMPMethod(RetargetingMethod):
             )
 
         self.model = DMPModel(model_cfg, max_joints=domain_spec.max_joints).to(self.device)
+        # Past fakes the discriminator is also trained on, in its input shape: positions padded to max_joints, so
+        # retargets onto every skeleton share the one pool.
+        self.replay_buffer = ReplayBuffer(self.cfg.replay_buffer_size)
 
         self.generator_optimizer = torch.optim.Adam(
             self.model.generator_parameters(), lr=learning_rate, betas=tuple(self.cfg.betas)
@@ -271,12 +275,9 @@ class DMPMethod(RetargetingMethod):
         samples = torch.cat([route.samples for route in state.routes])
         return torch.cat([route.fake_latent for route in state.routes]), state.source.latent[samples]
 
-    def route_scores(self, state: ForwardState, detach: bool = False) -> torch.Tensor:
+    def route_scores(self, state: ForwardState) -> torch.Tensor:
         """ Patch scores of every retarget, in route order: [B, T - kernel_size + 1]. """
-        return torch.cat([
-            self.model.discriminator(route.fake_positions.detach() if detach else route.fake_positions)
-            for route in state.routes
-        ])
+        return torch.cat([self.model.discriminator(route.fake_positions) for route in state.routes])
 
     def compute_generator_losses(self, state: ForwardState) -> Dict[str, torch.Tensor]:
         """
@@ -322,10 +323,15 @@ class DMPMethod(RetargetingMethod):
     def compute_discriminator_losses(self, state: ForwardState) -> Dict[str, torch.Tensor]:
         """
         Least-squares discriminator loss, logged as "discriminator": the batch's real motion is pushed to 1 and
-        every retarget of it, detached, to 0.
+        its retargets to 0. The retargets are detached, padded to the discriminator's `max_joints` and mixed with
+        past ones through the replay buffer (`DMPConfig.replay_buffer_size`; 0 passes them straight through).
         """
-        real = self.model.discriminator(state.source.positions)
-        fake = self.route_scores(state, detach=True)
+        discriminator = self.model.discriminator
+        real = discriminator(state.source.positions)
+        fake = discriminator(self.replay_buffer.query(torch.cat([
+            F.pad(route.fake_positions.detach(), (0, 0, 0, discriminator.max_joints - route.fake_positions.shape[2]))
+            for route in state.routes
+        ])))
         return {
             "discriminator": 0.5 * (F.mse_loss(real, torch.ones_like(real)) + F.mse_loss(fake, torch.zeros_like(fake)))
         }

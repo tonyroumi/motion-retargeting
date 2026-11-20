@@ -395,6 +395,61 @@ class TestTraining:
         expected = 0.5 * (F.mse_loss(real, torch.ones_like(real)) + F.mse_loss(scores, torch.zeros_like(scores)))
         assert torch.isclose(method.compute_discriminator_losses(state)["discriminator"], expected)
 
+    def test_the_discriminator_reads_its_fakes_through_the_replay_buffer(self):
+        torch.manual_seed(0)
+        method = make_method()
+        assert method.replay_buffer.pool_size == DMPConfig().replay_buffer_size == 50
+        state = method.forward_state(make_batch(method.domain_spec, batch_size=16))
+        discriminator = method.model.discriminator
+        adversarial = method.compute_generator_losses(state)["adversarial"]
+
+        queried = []
+        replayed = torch.randn(16, WINDOW, discriminator.max_joints, 3)
+        method.replay_buffer.query = lambda fakes: queried.append(fakes) or replayed
+
+        loss = method.compute_discriminator_losses(state)["discriminator"]
+
+        # Every retarget, detached and padded to the discriminator's width, in route order.
+        fakes, = queried
+        assert not fakes.requires_grad and fakes.shape == (16, WINDOW, discriminator.max_joints, 3)
+        expected = torch.cat([
+            F.pad(route.fake_positions, (0, 0, 0, discriminator.max_joints - route.fake_positions.shape[2]))
+            for route in state.routes
+        ])
+        assert torch.equal(fakes, expected)
+
+        # The loss is on what the buffer returned.
+        real, fake = discriminator(state.source.positions), discriminator(replayed)
+        assert torch.isclose(loss, 0.5 * (F.mse_loss(real, torch.ones_like(real)) + F.mse_loss(fake, torch.zeros_like(fake))))
+        # The generator's adversarial term still reads the current fakes.
+        assert torch.equal(method.compute_generator_losses(state)["adversarial"], adversarial)
+
+    def test_the_replay_buffer_pools_fakes_of_every_skeleton(self):
+        torch.manual_seed(0)
+        method = make_method()
+        for skeleton in (0, 1, 0):
+            method.train_step(make_batch(method.domain_spec, skeleton))
+
+        buffer = method.replay_buffer
+        assert buffer.num_items == len(buffer.items) == 3 * BATCH_SIZE
+        assert all(item.shape == (1, WINDOW, len(CMU_PARENTS), 3) for item in buffer.items)
+
+    def test_a_replay_buffer_of_size_zero_passes_the_fakes_through(self):
+        torch.manual_seed(0)
+        method = make_method(replay_buffer_size=0)
+        state = method.forward_state(make_batch(method.domain_spec, batch_size=16))
+        discriminator = method.model.discriminator
+
+        fakes = torch.randn(4, WINDOW, discriminator.max_joints, 3)
+        assert method.replay_buffer.query(fakes) is fakes
+
+        real, fake = discriminator(state.source.positions), method.route_scores(state)
+        expected = 0.5 * (F.mse_loss(real, torch.ones_like(real)) + F.mse_loss(fake, torch.zeros_like(fake)))
+        assert torch.isclose(method.compute_discriminator_losses(state)["discriminator"], expected)
+
+        method.train_step(make_batch(method.domain_spec))
+        assert method.replay_buffer.items == []
+
     def test_generator_terms(self):
         torch.manual_seed(0)
         method = make_method(reconstruction_lambda=2.0, position_lambda=3.0, latent_consistency_lambda=5.0)

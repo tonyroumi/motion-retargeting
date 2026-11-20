@@ -87,6 +87,9 @@ class DMPConfig:
     end_effector_lambda: float = 2000.0
     adversarial_lambda: float = 1.0
 
+    # Past fakes the discriminator update mixes in (0: none)
+    replay_buffer_size: int = 50
+
 
 @dataclass
 class BlocksConfig:
