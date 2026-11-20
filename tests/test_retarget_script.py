@@ -109,7 +109,7 @@ def check(path: Path, role: str, data_source: str, source: str, target: str) -> 
 
 
 def test_one_pair_writes_the_original_then_the_retargeted_motion(setup, tmp_path):
-    run(setup, tmp_path / "out", "--source", "amass", "--target", "bandai", "--target-bank", "1")
+    run(setup, tmp_path / "out", "--source", "amass", "--target", "bandai", "--target-bank", "1", "--no-visualize")
 
     pair = tmp_path / "out" / "amass_to_bandai"
     assert sorted(path.name for path in pair.iterdir()) == ["00_original_amass.npz", "01_retargeted_bandai.npz"]
@@ -119,7 +119,7 @@ def test_one_pair_writes_the_original_then_the_retargeted_motion(setup, tmp_path
 
 
 def test_all_retargets_every_ordered_pair_of_different_sources_and_never_overwrites(setup, tmp_path):
-    run(setup, tmp_path / "out", "--split", "train", "--index", "1")
+    run(setup, tmp_path / "out", "--split", "train", "--index", "1", "--no-visualize")
 
     sources = list(PARENTS)
     pairs = sorted(path.name for path in (tmp_path / "out").iterdir())
@@ -139,8 +139,37 @@ def test_a_whole_clip_is_trimmed_to_a_multiple_of_four_frames(setup, tmp_path):
     run(setup, tmp_path / "out", "--source", "lafan1", "--target", "cmu", "--clip", "--index", "2")
 
     folder = tmp_path / "out" / "lafan1_to_cmu"
+    assert (folder / "02_side_by_side.gif").stat().st_size > 0
     assert check(folder / "00_original_lafan1.npz", "original", "lafan1", "lafan1", "cmu") == 60
     assert check(folder / "01_retargeted_cmu.npz", "retargeted", "cmu", "lafan1", "cmu") == 60
+
+
+def test_every_pair_saves_a_side_by_side_gif_and_never_overwrites_it(setup, tmp_path, monkeypatch):
+    script = setup[0]
+    drawn = []
+
+    def fake_visualize(positions, parent_indices, fps, save_path):
+        drawn.append((positions.shape, len(parent_indices), fps))
+        Path(save_path).write_bytes(b"GIF")
+
+    monkeypatch.setattr(script, "visualize_motion", fake_visualize)
+    run(setup, tmp_path / "out", "--source", "amass")
+
+    for target in ("cmu", "bandai", "lafan1"):
+        folder = tmp_path / "out" / f"amass_to_{target}"
+        assert sorted(path.name for path in folder.iterdir()) == [
+            "00_original_amass.npz", f"01_retargeted_{target}.npz", "02_side_by_side.gif",
+        ]
+    # Both skeletons in one figure: the source's joints, then the target's.
+    joints = [len(PARENTS["amass"]) + len(PARENTS[target]) for target in ("cmu", "bandai", "lafan1")]
+    assert sorted(count for _, count, _ in drawn) == sorted(joints)
+    assert all(shape == (16, count, 3) and fps == 30.0 for shape, count, fps in drawn)
+
+    (tmp_path / "again" / "amass_to_cmu").mkdir(parents=True)
+    (tmp_path / "again" / "amass_to_cmu" / "02_side_by_side.gif").write_bytes(b"old")
+    with pytest.raises(FileExistsError):
+        run(setup, tmp_path / "again", "--source", "amass", "--target", "cmu")
+    assert not (tmp_path / "again" / "amass_to_cmu" / "00_original_amass.npz").exists()
 
 
 def test_refuses_a_checkpoint_of_other_statistics_and_bad_indices(setup, tmp_path):

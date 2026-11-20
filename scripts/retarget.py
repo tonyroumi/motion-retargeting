@@ -8,6 +8,11 @@ folder of their own that must not already hold either file:
 
     <output-dir>/<source>_to_<target>/00_original_<source>.npz
     <output-dir>/<source>_to_<target>/01_retargeted_<target>.npz
+    <output-dir>/<source>_to_<target>/02_side_by_side.gif
+
+The GIF (skipped with --no-visualize) is drawn like DMP's training visualizations (`DMPMethod.visualize`): the
+source motion on the left and the retargeted motion on the right, in world positions, the right one shifted along
+X to start half a metre beyond the left one, at the motion's frame rate (30 when the config sets none).
 
 Each .npz (plain arrays, loadable with `numpy.load` without pickle) holds:
     positions          [T, J, 3]     world joint positions from DMP's FK, in metres. The root is placed at its
@@ -56,6 +61,7 @@ import torch
 import yaml
 
 from motion_retargeting.data.adapters.factory import build_adapter
+from motion_retargeting.data.visualization.visualize import visualize_motion
 from motion_retargeting.kinematics.quaternions import quat_normalize
 from motion_retargeting.methods.dmp.config import DMPConfig, DMPModelConfig, DomainSpec
 from motion_retargeting.methods.dmp.data import DMPDataConfig, DMPDataset, build_dmp_splits, resample_indices, to_rows
@@ -79,6 +85,7 @@ def parse_args(argv=None) -> argparse.Namespace:
                         help="Window index among the source's windows in the split (with --clip: its clip index)")
     parser.add_argument("--clip", action="store_true", help="Retarget a whole adapter clip instead of one window")
     parser.add_argument("--target-bank", type=int, default=0, help="Skeleton bank of the target data source, among its own banks")
+    parser.add_argument("--no-visualize", action="store_true", help="Skip the side-by-side GIF of every pair")
     parser.add_argument("--device", default="cpu")
     return parser.parse_args(argv)
 
@@ -205,6 +212,19 @@ def export(method: DMPMethod, motion: torch.Tensor, bank_id: int) -> Dict[str, n
     return {key: value.cpu().numpy() for key, value in arrays.items()}
 
 
+def save_side_by_side(path: Path, original: Dict[str, Any], retargeted: Dict[str, Any], fps: float) -> None:
+    """ The original (left) next to the retargeted motion (right), laid out as `DMPMethod.visualize` does. """
+    left, right = torch.from_numpy(original["positions"]), torch.from_numpy(retargeted["positions"])
+    # Half a metre beyond the source, along X.
+    shift = (left[..., 0].max() - right[..., 0].min() + 0.5).item()
+    right = right + right.new_tensor([shift, 0.0, 0.0])
+
+    parents = original["position_parents"].tolist() + [
+        parent + left.shape[1] if parent >= 0 else -1 for parent in retargeted["position_parents"].tolist()
+    ]
+    visualize_motion(torch.cat([left, right], dim=1), parent_indices=parents, fps=fps, save_path=path)
+
+
 def save(path: Path, arrays: Dict[str, Any]) -> None:
     with open(path, "xb") as file:  # Never overwrite.
         np.savez(file, **arrays)
@@ -228,6 +248,7 @@ def main(argv=None) -> None:
         (source, target): (
             output_dir / f"{source}_to_{target}" / f"00_original_{source}.npz",
             output_dir / f"{source}_to_{target}" / f"01_retargeted_{target}.npz",
+            *([] if args.no_visualize else [output_dir / f"{source}_to_{target}" / "02_side_by_side.gif"]),
         )
         for source, target in pairs
     }
@@ -268,15 +289,21 @@ def main(argv=None) -> None:
             "source_data_source": source, "source_bank_id": bank_id, "source_bank_index": bank_index,
             "target_data_source": target, "target_bank_id": target_bank_id, "target_bank_index": args.target_bank,
         }
-        original_path, retargeted_path = paths[(source, target)]
-        outputs.append((original_path, {**export(method, motion, bank_id), **common,
-                                        "role": "original", "data_source": source, "bank_id": bank_id}))
-        outputs.append((retargeted_path, {**export(method, fake, target_bank_id), **common,
-                                          "role": "retargeted", "data_source": target, "bank_id": target_bank_id}))
+        original_path, retargeted_path, *gif_path = paths[(source, target)]
+        original = {**export(method, motion, bank_id), **common,
+                    "role": "original", "data_source": source, "bank_id": bank_id}
+        retargeted = {**export(method, fake, target_bank_id), **common,
+                      "role": "retargeted", "data_source": target, "bank_id": target_bank_id}
+        outputs.append((original_path, original, retargeted_path, retargeted, gif_path, 30.0 if fps is None else fps))
 
-    for path, arrays in outputs:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        save(path, arrays)
+    for original_path, original, retargeted_path, retargeted, gif_path, fps in outputs:
+        original_path.parent.mkdir(parents=True, exist_ok=True)
+        save(original_path, original)
+        save(retargeted_path, retargeted)
+        if gif_path:
+            if gif_path[0].exists():  # Never overwrite.
+                raise FileExistsError(f"Refusing to overwrite existing output: {gif_path[0]}")
+            save_side_by_side(gif_path[0], original, retargeted, fps)
 
 
 if __name__ == "__main__":
