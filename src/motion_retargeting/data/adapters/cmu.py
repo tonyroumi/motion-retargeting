@@ -17,7 +17,7 @@ import numpy as np
 import torch
 
 from motion_retargeting.data.representations.motion import MotionData
-from motion_retargeting.kinematics.quaternions import quat_mul
+from motion_retargeting.kinematics.quaternions import quat_apply, quat_conjugate, quat_mul
 
 
 INCHES_TO_METERS = 2.54 / 100.0
@@ -60,9 +60,14 @@ class CMUAdapter(MotionSourceAdapter):
             root_rotation_yup = zforward_to_xforward_quaternion(torch.as_tensor(local_rotations[:, 0]))
             local_rotations[:, 0] = root_rotation_yup
 
+            # ASF subjects face +Z in their own frame.
+            local_rotations, offsets = zforward_to_xforward_body(
+                torch.as_tensor(local_rotations), torch.as_tensor(asf.offsets)
+            )
+
             motion = self._construct_motion(
                 parents=asf.parents,
-                offsets=asf.offsets,
+                offsets=offsets,
                 joint_rotations=local_rotations,
                 root_position=root_positions_yup,
                 fps=120.0,  # CMU reports 120 fps
@@ -318,3 +323,27 @@ def zforward_to_xforward_vector(v: torch.Tensor) -> torch.Tensor:
         y,   # new y
         -x,  # new z
     ], dim=-1)
+
+
+def zforward_to_xforward_body(joint_rotations: torch.Tensor, offsets: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
+    """
+    Re-express a Y-up skeleton that faces +Z in its own frame so that it faces +X, the canonical
+    forward: the rest pose turns +90 degrees about Y, and every joint frame with it, so the root's
+    local +X is the character's forward (as `extract_heading_yup` assumes) and +Z its right.
+    World joint positions, and so the root position, are unchanged:
+
+        q_root' = q_root * A^-1,  q_j' = A * q_j * A^-1,  offset_j' = A * offset_j
+
+    joint_rotations: [T, J, 4] (w, x, y, z); joint 0 is the root's global rotation
+    offsets:         [J, 3]
+    """
+    import math
+
+    turn = joint_rotations.new_tensor([math.cos(math.pi / 4), 0.0, math.sin(math.pi / 4), 0.0])
+    turn_inverse = quat_conjugate(turn)
+
+    joint_rotations = joint_rotations.clone()
+    joint_rotations[:, 0] = quat_mul(joint_rotations[:, 0], turn_inverse)
+    joint_rotations[:, 1:] = quat_mul(quat_mul(turn, joint_rotations[:, 1:]), turn_inverse)
+
+    return joint_rotations, quat_apply(turn.to(offsets.dtype).expand(*offsets.shape[:-1], 4), offsets)
