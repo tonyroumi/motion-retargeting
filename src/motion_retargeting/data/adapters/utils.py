@@ -24,6 +24,17 @@ LEFT = (0.0, 0.0, -1.0)
 RIGHT = (0.0, 0.0, 1.0)
 
 
+def continuous_signs(rotations: torch.Tensor) -> torch.Tensor:
+    """
+    [T, J, 4] quaternions -> the same rotations with each joint's sign continuous over time: q becomes -q wherever
+    its dot product with the previous frame's (as returned) is negative. q and -q are the same rotation, so world
+    positions are unchanged; only the sign jumps the networks would otherwise see between frames go away.
+    """
+    flips = (rotations[1:] * rotations[:-1]).sum(dim=-1) < 0  # [T - 1, J]
+    signs = torch.cat([torch.zeros_like(flips[:1]), flips]).long().cumsum(dim=0) % 2  # [T, J], odd: flipped
+    return torch.where(signs[..., None] == 1, -rotations, rotations)
+
+
 def swing(source: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
     """ The smallest rotation taking direction `source` [3] onto direction `target` [3], (w, x, y, z). """
     source, target = F.normalize(source, dim=0), F.normalize(target, dim=0)

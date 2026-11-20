@@ -31,7 +31,7 @@ from motion_retargeting.kinematics.quaternions import quat_apply, quat_conjugate
 
 from .base import MotionSourceAdapter
 from .cmu import zforward_to_xforward_body, zforward_to_xforward_quaternion, zforward_to_xforward_vector
-from .utils import DOWN, FORWARD, LEFT, RIGHT, UP, canonical_rest
+from .utils import DOWN, FORWARD, LEFT, RIGHT, UP, canonical_rest, continuous_signs
 
 
 CENTIMETERS_TO_METERS = 0.01
@@ -92,6 +92,7 @@ class BANDAIAdapter(MotionSourceAdapter):
             joint_rotations, offsets = canonical_rest(
                 parents, joint_names, offsets, joint_rotations, REST_BONES, REST_BRANCHES
             )
+            joint_rotations = continuous_signs(joint_rotations)
 
             motion = self._construct_motion(
                 parents=parents,

@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 import math
+from pathlib import Path
 
 from .reference_bvh import ReferenceBVHAdapter
-from .utils import DOWN, FORWARD, LEFT, RIGHT, UP
+from motion_retargeting.data.representations.motion import MotionData
+
+from .utils import DOWN, FORWARD, LEFT, RIGHT, UP, continuous_signs
 
 
 class LAFAN1Adapter(ReferenceBVHAdapter):
@@ -42,6 +45,12 @@ class LAFAN1Adapter(ReferenceBVHAdapter):
 
     def __init__(self, device: str = "cpu"):
         super().__init__("lafan1", device=device)
+
+    def _read_clip(self, path: Path) -> MotionData:
+        # Its quaternions change sign between frames; make every joint's continuous.
+        motion = super()._read_clip(path)
+        motion.joint_rotations = continuous_signs(motion.joint_rotations)
+        return motion
 
 
 class DogAdapter(ReferenceBVHAdapter):
