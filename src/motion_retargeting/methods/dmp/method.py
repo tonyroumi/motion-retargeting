@@ -120,7 +120,8 @@ class DMPMethod(RetargetingMethod):
             gradient still flows through them
           - discriminator update, on the fakes of that same forward
         An update whose objective is not finite is skipped with a warning: its optimizer does not step.
-        Returns scalar metrics for logging, keyed by term (plus "total/...").
+        Returns scalar metrics for logging, each under one group: "generator/<term>", "discriminator/<term>" and
+        "total/<optimizer>".
         """
         state = self.forward_state(batch)
 
@@ -281,7 +282,7 @@ class DMPMethod(RetargetingMethod):
 
     def compute_generator_losses(self, state: ForwardState) -> Dict[str, torch.Tensor]:
         """
-        Weighted generator terms, each logged on its own. On the batch's own motion:
+        Weighted generator terms, each logged on its own as "generator/<term>". On the batch's own motion:
           - reconstruction: the normalized rows of the motion decoded back onto its own bank
           - position:       that reconstruction's joint positions
           - root_position:  that reconstruction's root position, over the skeleton height of its bank
@@ -295,19 +296,19 @@ class DMPMethod(RetargetingMethod):
         source = state.source
         losses = {}
 
-        losses["reconstruction"] = cfg.reconstruction_lambda * F.mse_loss(source.reconstruction, source.motion)
-        losses["position"] = cfg.position_lambda * F.mse_loss(source.reconstruction_positions, source.positions)
+        losses["generator/reconstruction"] = cfg.reconstruction_lambda * F.mse_loss(source.reconstruction, source.motion)
+        losses["generator/position"] = cfg.position_lambda * F.mse_loss(source.reconstruction_positions, source.positions)
         # Entry 0 of the positions is the root's world position.
         heights = self.heights[source.skeleton][source.bank_ids][:, None, None]
-        losses["root_position"] = cfg.root_position_lambda * F.mse_loss(
+        losses["generator/root_position"] = cfg.root_position_lambda * F.mse_loss(
             source.reconstruction_positions[:, :, 0] / heights, source.positions[:, :, 0] / heights
         )
 
         fake_latent, source_latent = self.route_latents(state)
-        losses["latent_consistency"] = cfg.latent_consistency_lambda * F.l1_loss(fake_latent, source_latent)
+        losses["generator/latent_consistency"] = cfg.latent_consistency_lambda * F.l1_loss(fake_latent, source_latent)
 
         source_velocity = self.end_effector_velocity(source.skeleton, source.positions, source.bank_ids)
-        losses["end_effector"] = cfg.end_effector_lambda * F.mse_loss(
+        losses["generator/end_effector"] = cfg.end_effector_lambda * F.mse_loss(
             torch.cat([
                 self.end_effector_velocity(route.skeleton, route.fake_positions, route.target_ids)
                 for route in state.routes
@@ -316,13 +317,13 @@ class DMPMethod(RetargetingMethod):
         )
 
         scores = self.route_scores(state)
-        losses["adversarial"] = cfg.adversarial_lambda * F.mse_loss(scores, torch.ones_like(scores))
+        losses["generator/adversarial"] = cfg.adversarial_lambda * F.mse_loss(scores, torch.ones_like(scores))
 
         return losses
 
     def compute_discriminator_losses(self, state: ForwardState) -> Dict[str, torch.Tensor]:
         """
-        Least-squares discriminator loss, logged as "discriminator": the batch's real motion is pushed to 1 and
+        Least-squares discriminator loss, logged as "discriminator/loss": the batch's real motion is pushed to 1 and
         its retargets to 0. The retargets are detached, padded to the discriminator's `max_joints` and mixed with
         past ones through the replay buffer (`DMPConfig.replay_buffer_size`; 0 passes them straight through).
         """
@@ -333,7 +334,7 @@ class DMPMethod(RetargetingMethod):
             for route in state.routes
         ])))
         return {
-            "discriminator": 0.5 * (F.mse_loss(real, torch.ones_like(real)) + F.mse_loss(fake, torch.zeros_like(fake)))
+            "discriminator/loss": 0.5 * (F.mse_loss(real, torch.ones_like(real)) + F.mse_loss(fake, torch.zeros_like(fake)))
         }
 
     @torch.no_grad()

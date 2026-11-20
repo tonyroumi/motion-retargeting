@@ -34,7 +34,7 @@ from motion_retargeting.methods.dmp.data import (
 from motion_retargeting.methods.dmp.kinematics import root_relative, world_positions
 from motion_retargeting.methods.dmp.method import DMPMethod
 from motion_retargeting.methods.dmp.model import DMPModel
-from motion_retargeting.training.trainer import Trainer
+from motion_retargeting.training.trainer import Trainer, TrainerConfig
 
 ROOT = Path(__file__).resolve().parents[1]
 TRAIN_SCRIPT = ROOT / "scripts" / "train.py"
@@ -47,7 +47,12 @@ BANDAI_PARENTS = [-1, 0, 1, 2, 3, 0, 5, 6, 7, 0, 9, 10, 11, 10, 13, 14, 15, 10, 
 LAFAN1_PARENTS = [-1, 0, 1, 2, 3, 0, 5, 6, 7, 0, 9, 10, 11, 12, 11, 14, 15, 16, 11, 18, 19, 20]
 
 NETWORKS = ("offset_encoder", "motion_encoder", "decoder", "discriminator")
-GENERATOR_TERMS = ("reconstruction", "position", "root_position", "latent_consistency", "end_effector", "adversarial")
+GENERATOR_TERMS = tuple(
+    f"generator/{term}"
+    for term in ("reconstruction", "position", "root_position", "latent_consistency", "end_effector", "adversarial")
+)
+# Every logged key is "<group>/<name>", the group one of these.
+METRIC_GROUPS = ("generator", "discriminator", "total", "val")
 
 BATCH_SIZE = 6
 WINDOW = 32
@@ -100,7 +105,7 @@ def make_method(spec=None, **cfg) -> DMPMethod:
 
 def generator_terms(metrics):
     """ The generator's terms among a train step's metrics: all but the discriminator's and the totals. """
-    return {name: value for name, value in metrics.items() if not name.startswith("total/") and name != "discriminator"}
+    return {name: value for name, value in metrics.items() if name.startswith("generator/")}
 
 
 class Source:
@@ -367,7 +372,7 @@ class TestTraining:
         before = {name: parameter.clone() for name, parameter in method.model.named_parameters()}
         metrics = method.train_step(make_batch(method.domain_spec, skeleton))
 
-        assert set(metrics) == {*GENERATOR_TERMS, "discriminator", "total/generator", "total/discriminator"}
+        assert set(metrics) == {*GENERATOR_TERMS, "discriminator/loss", "total/generator", "total/discriminator"}
         assert all(isinstance(value, float) and value == value for value in metrics.values())
 
         changed = {name for name, parameter in method.model.named_parameters() if not torch.equal(parameter, before[name])}
@@ -392,12 +397,12 @@ class TestTraining:
         fakes = [discriminator(route.fake_positions) for route in state.routes]
         scores = torch.cat(fakes)
         assert scores.shape == (16, WINDOW - 14)
-        assert torch.isclose(generator["adversarial"], F.mse_loss(scores, torch.ones_like(scores)))
+        assert torch.isclose(generator["generator/adversarial"], F.mse_loss(scores, torch.ones_like(scores)))
 
         # The batch's real motion against every retarget of it.
         real = discriminator(state.source.positions)
         expected = 0.5 * (F.mse_loss(real, torch.ones_like(real)) + F.mse_loss(scores, torch.zeros_like(scores)))
-        assert torch.isclose(method.compute_discriminator_losses(state)["discriminator"], expected)
+        assert torch.isclose(method.compute_discriminator_losses(state)["discriminator/loss"], expected)
 
     def test_the_discriminator_reads_its_fakes_through_the_replay_buffer(self):
         torch.manual_seed(0)
@@ -405,13 +410,13 @@ class TestTraining:
         assert method.replay_buffer.pool_size == DMPConfig().replay_buffer_size == 50
         state = method.forward_state(make_batch(method.domain_spec, batch_size=16))
         discriminator = method.model.discriminator
-        adversarial = method.compute_generator_losses(state)["adversarial"]
+        adversarial = method.compute_generator_losses(state)["generator/adversarial"]
 
         queried = []
         replayed = torch.randn(16, WINDOW, discriminator.max_joints, 3)
         method.replay_buffer.query = lambda fakes: queried.append(fakes) or replayed
 
-        loss = method.compute_discriminator_losses(state)["discriminator"]
+        loss = method.compute_discriminator_losses(state)["discriminator/loss"]
 
         # Every retarget, detached and padded to the discriminator's width, in route order.
         fakes, = queried
@@ -426,7 +431,7 @@ class TestTraining:
         real, fake = discriminator(state.source.positions), discriminator(replayed)
         assert torch.isclose(loss, 0.5 * (F.mse_loss(real, torch.ones_like(real)) + F.mse_loss(fake, torch.zeros_like(fake))))
         # The generator's adversarial term still reads the current fakes.
-        assert torch.equal(method.compute_generator_losses(state)["adversarial"], adversarial)
+        assert torch.equal(method.compute_generator_losses(state)["generator/adversarial"], adversarial)
 
     def test_the_replay_buffer_pools_fakes_of_every_skeleton(self):
         torch.manual_seed(0)
@@ -449,7 +454,7 @@ class TestTraining:
 
         real, fake = discriminator(state.source.positions), method.route_scores(state)
         expected = 0.5 * (F.mse_loss(real, torch.ones_like(real)) + F.mse_loss(fake, torch.zeros_like(fake)))
-        assert torch.isclose(method.compute_discriminator_losses(state)["discriminator"], expected)
+        assert torch.isclose(method.compute_discriminator_losses(state)["discriminator/loss"], expected)
 
         method.train_step(make_batch(method.domain_spec))
         assert method.replay_buffer.items == []
@@ -461,12 +466,12 @@ class TestTraining:
         losses = method.compute_generator_losses(state)
 
         source = state.source
-        assert torch.isclose(losses["reconstruction"], 2.0 * F.mse_loss(source.reconstruction, source.motion))
-        assert torch.isclose(losses["position"], 3.0 * F.mse_loss(source.reconstruction_positions, source.positions))
+        assert torch.isclose(losses["generator/reconstruction"], 2.0 * F.mse_loss(source.reconstruction, source.motion))
+        assert torch.isclose(losses["generator/position"], 3.0 * F.mse_loss(source.reconstruction_positions, source.positions))
         # Every sample's retarget against its own latent.
         fake = torch.cat([route.fake_latent for route in state.routes])
         own = torch.cat([source.latent[route.samples] for route in state.routes])
-        assert torch.isclose(losses["latent_consistency"], 5.0 * F.l1_loss(fake, own))
+        assert torch.isclose(losses["generator/latent_consistency"], 5.0 * F.l1_loss(fake, own))
 
     def test_end_effector_term(self):
         torch.manual_seed(0)
@@ -502,19 +507,19 @@ class TestTraining:
             torch.cat([own[route.samples] for route in state.routes]),
         )
         assert expected > 0
-        assert torch.isclose(losses["end_effector"], expected, rtol=1e-4)
+        assert torch.isclose(losses["generator/end_effector"], expected, rtol=1e-4)
 
         # Identical motions: every retarget its source's own motion on its source's own bank.
         same = make_method(make_spec(AMASS_PARENTS), end_effector_lambda=7.0)
         state = same.forward_state(make_batch(same.domain_spec))
         for route in state.routes:
             route.target_ids, route.fake_positions = state.source.bank_ids[route.samples], state.source.positions[route.samples]
-        assert same.compute_generator_losses(state)["end_effector"] == 0
+        assert same.compute_generator_losses(state)["generator/end_effector"] == 0
 
         # The term is in the objective the generator steps on.
         metrics = method.train_step(batch)
         terms = generator_terms(metrics)
-        assert "end_effector" in terms
+        assert "generator/end_effector" in terms
         assert metrics["total/generator"] == pytest.approx(sum(terms.values()), rel=1e-4)
 
     def test_root_position_term(self):
@@ -531,16 +536,16 @@ class TestTraining:
 
         expected = 3.0 * F.mse_loss(root(source.reconstruction), root(source.motion))
         assert expected > 0
-        assert torch.isclose(method.compute_generator_losses(state)["root_position"], expected, rtol=1e-4)
+        assert torch.isclose(method.compute_generator_losses(state)["generator/root_position"], expected, rtol=1e-4)
 
         # The reconstruction equal to the input.
         source.reconstruction, source.reconstruction_positions = source.motion, source.positions
-        assert method.compute_generator_losses(state)["root_position"] == 0
+        assert method.compute_generator_losses(state)["generator/root_position"] == 0
 
         # The term is in the objective the generator steps on.
         metrics = method.train_step(batch)
         terms = generator_terms(metrics)
-        assert "root_position" in terms
+        assert "generator/root_position" in terms
         assert metrics["total/generator"] == pytest.approx(sum(terms.values()), rel=1e-4)
 
     def test_a_non_finite_update_is_skipped_with_a_warning(self):
@@ -557,8 +562,8 @@ class TestTraining:
 
         # One warning per skipped update, naming its terms.
         generator, discriminator = [str(w.message) for w in caught if "Non-finite loss terms" in str(w.message)]
-        assert "total/generator step skipped" in generator and "'reconstruction'" in generator
-        assert "total/discriminator step skipped" in discriminator and "'discriminator'" in discriminator
+        assert "total/generator step skipped" in generator and "'generator/reconstruction'" in generator
+        assert "total/discriminator step skipped" in discriminator and "'discriminator/loss'" in discriminator
 
         for name, parameter in method.model.named_parameters():
             assert torch.equal(parameter, before[name])
@@ -579,6 +584,25 @@ class TestTraining:
         for skeleton in range(len(parents)):
             metrics = method.train_step(make_batch(method.domain_spec, skeleton))
             assert set(generator_terms(metrics)) == set(GENERATOR_TERMS)
+
+    def test_every_logged_key_is_under_one_group(self, tmp_path):
+        torch.manual_seed(0)
+        method = make_method()
+        batches = [make_batch(method.domain_spec, skeleton) for skeleton in (0, 1)]
+        trainer = Trainer(
+            method, batches, batches, TrainerConfig(log_dir=str(tmp_path), use_tensorboard=False, verbose=False, device="cpu"),
+        )
+
+        trainer.train_epoch()
+        validation = trainer.validate_epoch()
+        trainer.logger.write(validation, trainer.global_step)
+
+        keys = set(trainer.logger.history)
+        assert keys == {*GENERATOR_TERMS, "discriminator/loss", "total/generator", "total/discriminator", *validation}
+        for key in keys:
+            group, name = key.split("/")  # Exactly one "/"
+            assert group in METRIC_GROUPS and name, key
+        assert {key.split("/")[0] for key in validation} == {"val"}
 
     def test_validation_step_leaves_parameters_alone(self):
         torch.manual_seed(0)
