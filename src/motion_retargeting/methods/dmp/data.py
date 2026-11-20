@@ -11,12 +11,15 @@ its windows are split into train and holdout first, and the statistics are fit o
 
 All data sources form one motion domain (`DMPDataset`): the banks of every skeleton topology among them. A batch
 stacks windows of one topology, since topologies differ in their number of rows (`SkeletonBatchSampler`).
+
+With `balance_sources`, the training windows are drawn afresh every epoch instead (`BalancedDMPDataset`): as many
+from every source as the source with the most training windows has, at random start frames of its training frames.
 """
 
 from __future__ import annotations
 
 import bisect
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any, Dict, Iterator, List, Optional, Tuple
 
 import torch
@@ -36,6 +39,9 @@ class DMPDataConfig:
     stride: int = 32
     target_fps: Optional[float] = 30.0
     holdout_percent: int = 5
+    # Every source supplies as many training windows per epoch as the largest, drawn at random starts
+    # (see `BalancedDMPDataset`); the holdout and the statistics stay as they are.
+    balance_sources: bool = False
 
 
 def to_rows(joint_rotations: torch.Tensor, root_position: torch.Tensor) -> torch.Tensor:
@@ -48,6 +54,18 @@ def resample_indices(num_frames: int, fps: float, target_fps: float) -> torch.Te
     """ The source frame nearest to each timestamp of the target rate, from time zero to the clip's end. """
     indices = torch.arange(0, num_frames, fps / target_fps, dtype=torch.float64).round().long()
     return indices.clamp(max=num_frames - 1)
+
+
+@dataclass
+class Clips:
+    """ The clips a dataset's windows come from, and each window's clip and start frame. """
+    banks: torch.Tensor          # [C], each clip's skeleton bank
+    sources: torch.Tensor        # [C], each clip's data source, an index into the config's sources
+    lengths: torch.Tensor        # [C], frames, at the target rate
+    ends: torch.Tensor           # [C], the frames a training window may use: those before the clip's first held-out window
+    window_clips: torch.Tensor   # [N], each window's clip
+    window_starts: torch.Tensor  # [N], each window's start frame in its clip
+    rows: Optional[List[torch.Tensor]] = None  # [F, J + 1, 4] per clip, un-normalized; kept only to draw windows from
 
 
 class DMPMotionDataset(Dataset):
@@ -65,6 +83,7 @@ class DMPMotionDataset(Dataset):
         mean: torch.Tensor,
         std: torch.Tensor,
         parents: torch.Tensor,
+        clips: Optional[Clips] = None,
     ):
         self.motion = motion  # [N, W, J + 1, 4], un-normalized
         self.bank_ids = bank_ids  # [N]
@@ -72,6 +91,7 @@ class DMPMotionDataset(Dataset):
         self.mean = mean  # [K, J + 1, 4]
         self.std = std  # [K, J + 1, 4]
         self.parents = parents  # [J]
+        self.clips = clips
 
     @property
     def num_banks(self) -> int:
@@ -86,6 +106,9 @@ class DMPMotionDataset(Dataset):
             mean=self.mean,
             std=self.std,
             parents=self.parents,
+            clips=None if self.clips is None else replace(
+                self.clips, window_clips=self.clips.window_clips[indices], window_starts=self.clips.window_starts[indices]
+            ),
         )
 
     def __len__(self) -> int:
@@ -113,10 +136,16 @@ def fit_statistics(motion: torch.Tensor, bank_ids: torch.Tensor, num_banks: int)
     return mean, std
 
 
-def build_from_collections(collections: List[MotionCollection], config: DMPDataConfig) -> DMPMotionDataset:
+def build_from_collections(
+    collections: List[MotionCollection],
+    config: DMPDataConfig,
+    sources: Optional[List[int]] = None,
+) -> DMPMotionDataset:
     """
     Windows, skeleton banks and statistics of one skeleton topology, which every collection shares. The
     statistics here cover all windows; `split_holdout` replaces them with the training windows' own.
+    `sources` are the collections' indices among the config's sources (by default their order here). The
+    clips' rows are kept only with `config.balance_sources`.
     """
     parents = collections[0].topology.parents
     for collection in collections[1:]:
@@ -127,8 +156,11 @@ def build_from_collections(collections: List[MotionCollection], config: DMPDataC
     bank_ids: List[int] = []
     banks: Dict[tuple, int] = {}
     offsets: List[torch.Tensor] = []
+    clip_banks, clip_sources, clip_lengths, clip_rows = [], [], [], []
+    window_clips: List[int] = []
+    window_starts: List[int] = []
 
-    for collection in collections:
+    for source, collection in zip(sources if sources is not None else range(len(collections)), collections):
         for clip in collection.motions:
             rows = to_rows(clip.joint_rotations, clip.root_position)
             if config.target_fps is not None and clip.fps != config.target_fps:
@@ -145,6 +177,14 @@ def build_from_collections(collections: List[MotionCollection], config: DMPDataC
             windows.extend(rows[start:start + config.sequence_length] for start in starts)
             bank_ids.extend([bank] * len(starts))
 
+            window_clips.extend([len(clip_lengths)] * len(starts))
+            window_starts.extend(starts)
+            clip_banks.append(bank)
+            clip_sources.append(source)
+            clip_lengths.append(rows.shape[0])
+            if config.balance_sources:
+                clip_rows.append(rows)
+
     if not windows:
         raise ValueError(f"No clip is long enough for a window of {config.sequence_length} frames")
 
@@ -159,13 +199,23 @@ def build_from_collections(collections: List[MotionCollection], config: DMPDataC
         mean=mean,
         std=std,
         parents=parents,
+        clips=Clips(
+            banks=torch.tensor(clip_banks, dtype=torch.long),
+            sources=torch.tensor(clip_sources, dtype=torch.long),
+            lengths=torch.tensor(clip_lengths, dtype=torch.long),
+            ends=torch.tensor(clip_lengths, dtype=torch.long),
+            window_clips=torch.tensor(window_clips, dtype=torch.long),
+            window_starts=torch.tensor(window_starts, dtype=torch.long),
+            rows=clip_rows if config.balance_sources else None,
+        ),
     )
 
 
 def split_holdout(dataset: DMPMotionDataset, holdout_percent: int = 5) -> Tuple[DMPMotionDataset, DMPMotionDataset]:
     """
     (train, holdout): each bank's first windows, in order, train (at least one) and its last ones are held out. Both are
-    normalized with statistics fit on the training windows alone; the holdout never contributes.
+    normalized with statistics fit on the training windows alone; the holdout never contributes. The training split's
+    `clips.ends` stop each clip at its first held-out window.
     """
     train_indices, holdout_indices = [], []
     for bank in range(dataset.num_banks):
@@ -178,6 +228,11 @@ def split_holdout(dataset: DMPMotionDataset, holdout_percent: int = 5) -> Tuple[
     train, holdout = dataset.subset(torch.cat(train_indices)), dataset.subset(torch.cat(holdout_indices))
     train.mean, train.std = fit_statistics(train.motion, train.bank_ids, dataset.num_banks)
     holdout.mean, holdout.std = train.mean, train.std
+
+    if train.clips is not None:
+        held = holdout.clips
+        ends = train.clips.lengths.scatter_reduce(0, held.window_clips, held.window_starts, "amin")
+        train.clips = replace(train.clips, ends=ends)
     return train, holdout
 
 
@@ -190,31 +245,111 @@ class DMPDataset(Dataset):
 
     def __init__(self, skeletons: List[DMPMotionDataset]):
         self.skeletons = skeletons
-        # Each topology's first window and first bank, in the numbering of the domain.
-        self.window_starts = [0]
+        # Each topology's first bank, in the numbering of the domain.
         self.bank_starts = [0]
         for skeleton in skeletons[:-1]:
-            self.window_starts.append(self.window_starts[-1] + len(skeleton))
             self.bank_starts.append(self.bank_starts[-1] + skeleton.num_banks)
+
+    def sizes(self) -> List[int]:
+        """ The number of windows of each topology. """
+        return [len(skeleton) for skeleton in self.skeletons]
+
+    @property
+    def window_starts(self) -> List[int]:
+        """ Each topology's first window, in the numbering of the domain. """
+        starts = [0]
+        for size in self.sizes()[:-1]:
+            starts.append(starts[-1] + size)
+        return starts
+
+    def resample(self) -> None:
+        """ Draw this epoch's windows (`SkeletonBatchSampler` calls it per epoch). Fixed windows need none. """
 
     @property
     def num_banks(self) -> int:
         return sum(skeleton.num_banks for skeleton in self.skeletons)
 
     def __len__(self) -> int:
-        return sum(len(skeleton) for skeleton in self.skeletons)
+        return sum(self.sizes())
 
     def __getitem__(self, idx: int) -> Dict[str, torch.Tensor]:
-        skeleton = bisect.bisect_right(self.window_starts, idx) - 1
-        item = self.skeletons[skeleton][idx - self.window_starts[skeleton]]
+        starts = self.window_starts
+        skeleton = bisect.bisect_right(starts, idx) - 1
+        item = self.skeletons[skeleton][idx - starts[skeleton]]
         return {"motion": item["motion"], "bank_id": item["bank_id"] + self.bank_starts[skeleton]}
+
+
+class BalancedDMPDataset(DMPDataset):
+    """
+    The training windows with every data source balanced. Every epoch (`resample`) each source draws
+    `samples_per_source` windows, as many as the source with the most fixed training windows has, the largest
+    included. A window starts at a uniformly random frame of a clip's training frames, those before its first
+    held-out window (`Clips.ends`), and a clip is drawn in proportion to its number of such starts, so every start
+    of a source is equally likely. The draws use torch's global random state.
+
+    The fixed training windows of `skeletons` keep their statistics, which normalize the drawn windows; nothing is
+    drawn from the holdout.
+    """
+
+    def __init__(self, skeletons: List[DMPMotionDataset], window: int, source_names: Optional[List[str]] = None):
+        super().__init__(skeletons)
+        self.window = window
+
+        counts: Dict[int, int] = {}
+        usable: Dict[int, int] = {}
+        for skeleton in skeletons:
+            clips = skeleton.clips
+            for source in clips.sources.unique().tolist():
+                counts[source] = counts.get(source, 0) + int((clips.sources[clips.window_clips] == source).sum())
+                usable[source] = usable.get(source, 0) + int(self.num_starts(clips)[clips.sources == source].sum())
+        name = lambda source: source_names[source] if source_names else str(source)
+        for source, starts in usable.items():
+            if starts == 0:
+                raise ValueError(f"Source {name(source)} has no training frames for a window of {window} frames")
+
+        self.training_windows = {name(source): count for source, count in sorted(counts.items())}
+        self.samples_per_source = max(counts.values())
+        # This epoch's windows of each topology: (clip, start frame), [n] each.
+        self.drawn: List[Tuple[torch.Tensor, torch.Tensor]] = []
+        self.resample()
+
+    def num_starts(self, clips: Clips) -> torch.Tensor:
+        """ [C], the number of start frames of a window within each clip's training frames. """
+        return (clips.ends - self.window + 1).clamp(min=0)
+
+    def resample(self) -> None:
+        self.drawn = []
+        for skeleton in self.skeletons:
+            clips = skeleton.clips
+            num_starts = self.num_starts(clips)
+            drawn_clips, drawn_starts = [], []
+            for source in clips.sources.unique().tolist():
+                weights = torch.where(clips.sources == source, num_starts, 0).double()
+                clip = torch.multinomial(weights, self.samples_per_source, replacement=True)
+                start = (torch.rand(self.samples_per_source, dtype=torch.float64) * num_starts[clip]).long()
+                drawn_clips.append(clip)
+                drawn_starts.append(torch.minimum(start, num_starts[clip] - 1))
+            self.drawn.append((torch.cat(drawn_clips), torch.cat(drawn_starts)))
+
+    def sizes(self) -> List[int]:
+        return [clips.shape[0] for clips, _ in self.drawn]
+
+    def __getitem__(self, idx: int) -> Dict[str, torch.Tensor]:
+        starts = self.window_starts
+        index = bisect.bisect_right(starts, idx) - 1
+        skeleton, (clips, frames) = self.skeletons[index], self.drawn[index]
+        clip, start = int(clips[idx - starts[index]]), int(frames[idx - starts[index]])
+
+        bank = skeleton.clips.banks[clip]
+        motion = skeleton.clips.rows[clip][start:start + self.window]
+        return {"motion": (motion - skeleton.mean[bank]) / skeleton.std[bank], "bank_id": bank + self.bank_starts[index]}
 
 
 class SkeletonBatchSampler(Sampler[List[int]]):
     """
     Batches of `DMPDataset` windows, every batch of one skeleton topology. Each window is in one batch per epoch. With
     `shuffle`, every topology's windows are shuffled and the batches of all topologies come in a random order; without
-    it, in order.
+    it, in order. Every epoch starts by having the dataset draw its windows (`DMPDataset.resample`).
     """
 
     def __init__(self, dataset: DMPDataset, batch_size: int, shuffle: bool = True):
@@ -223,28 +358,31 @@ class SkeletonBatchSampler(Sampler[List[int]]):
         self.shuffle = shuffle
 
     def __iter__(self) -> Iterator[List[int]]:
+        self.dataset.resample()
         batches = []
-        for skeleton, start in zip(self.dataset.skeletons, self.dataset.window_starts):
-            order = torch.randperm(len(skeleton)) if self.shuffle else torch.arange(len(skeleton))
-            batches.extend((start + order[i:i + self.batch_size]).tolist() for i in range(0, len(skeleton), self.batch_size))
+        for size, start in zip(self.dataset.sizes(), self.dataset.window_starts):
+            order = torch.randperm(size) if self.shuffle else torch.arange(size)
+            batches.extend((start + order[i:i + self.batch_size]).tolist() for i in range(0, size, self.batch_size))
         if self.shuffle:
             batches = [batches[i] for i in torch.randperm(len(batches)).tolist()]
         return iter(batches)
 
     def __len__(self) -> int:
-        return sum(-(-len(skeleton) // self.batch_size) for skeleton in self.dataset.skeletons)
+        return sum(-(-size // self.batch_size) for size in self.dataset.sizes())
 
 
 def build_dmp_splits(dataset_cfg: Dict[str, Any]) -> Tuple[DMPDataset, DMPDataset]:
     """
     (train, holdout) from the `dataset` section of the config: `sources`, every data source of the one motion
     domain, and `params` (`DMPDataConfig`). Sources of the same skeleton topology share its dataset, and the
-    topologies come in the order of the sources that first have them.
+    topologies come in the order of the sources that first have them. With `balance_sources` the training split is a
+    `BalancedDMPDataset`; the holdout is the same either way.
     """
     config = DMPDataConfig(**(dataset_cfg.get("params") or {}))
 
+    sources = list(dataset_cfg["sources"])
     topologies: List[Tuple[List[str], List[MotionCollection]]] = []
-    for source in dataset_cfg["sources"]:
+    for source in sources:
         collection = build_adapter(source).load()
         for names, collections in topologies:
             if torch.equal(collections[0].topology.parents, collection.topology.parents):
@@ -256,10 +394,17 @@ def build_dmp_splits(dataset_cfg: Dict[str, Any]) -> Tuple[DMPDataset, DMPDatase
 
     train_datasets, holdout_datasets = [], []
     for names, collections in topologies:
-        dataset = build_from_collections(collections, config)
+        dataset = build_from_collections(collections, config, [sources.index(name) for name in names])
         print(f"[DMPData] {', '.join(names)}: {len(dataset)} windows, {dataset.num_banks} skeleton banks")
 
         train, holdout = split_holdout(dataset, config.holdout_percent)
         train_datasets.append(train)
         holdout_datasets.append(holdout)
-    return DMPDataset(train_datasets), DMPDataset(holdout_datasets)
+
+    if not config.balance_sources:
+        return DMPDataset(train_datasets), DMPDataset(holdout_datasets)
+
+    train = BalancedDMPDataset(train_datasets, config.sequence_length, sources)
+    for name, count in train.training_windows.items():
+        print(f"[DMPData] balance_sources: {name}: {count} training windows -> {train.samples_per_source} random windows per epoch")
+    return train, DMPDataset(holdout_datasets)

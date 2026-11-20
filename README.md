@@ -40,6 +40,7 @@ dataset:
     stride: 32
     target_fps: 30
     holdout_percent: 5
+    balance_sources: false
 ```
 
 Every source gives its skeletons one convention: offsets in metres that stand the skeleton upright in a T-pose
@@ -52,7 +53,10 @@ equal, and each bank gets its own normalization statistics, fit on its training 
 split off (each bank keeps at least one training window). Sources of different skeleton topologies may be listed together
 as long as every topology pools onto the same primitive graph; otherwise the method refuses the config with an error.
 Each batch holds windows of one topology, and every topology's windows are seen once per epoch, so a source contributes
-in proportion to its windows.
+in proportion to its windows. With `balance_sources: true` every source instead supplies as many training windows per
+epoch as the largest, drawn afresh every epoch at uniformly random start frames of its clips' training frames (a clip in
+proportion to its usable length, never reaching a held-out window). The holdout and the normalization statistics, fit
+on the fixed training windows, are the same either way.
 
 ### Training
 

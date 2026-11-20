@@ -13,6 +13,9 @@ dataset:
     stride: 32
     target_fps: 30
     holdout_percent: 5
+    # true: every source supplies as many training windows per epoch as the largest, drawn afresh each epoch at
+    # random start frames of its clips' training frames. The holdout and the statistics are unchanged.
+    balance_sources: false
 
 method:
   # DMP is the only method, and the default when no name is given.

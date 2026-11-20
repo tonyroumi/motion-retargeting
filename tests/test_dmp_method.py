@@ -21,6 +21,7 @@ from motion_retargeting.data.representations.skeleton import SkeletonTopology
 from motion_retargeting.kinematics import ForwardKinematics
 from motion_retargeting.methods.dmp.config import DMPConfig, DMPModelConfig, DomainSpec, SkeletonSpec
 from motion_retargeting.methods.dmp.data import (
+    BalancedDMPDataset,
     DMPDataConfig,
     DMPDataset,
     SkeletonBatchSampler,
@@ -68,10 +69,10 @@ def clip(num_joints: int, scale: float = 1.0, seed: int = 0, frames: int = 130) 
     return MotionData(offsets=offsets, joint_rotations=rotations, fps=30.0, root_position=root)
 
 
-def collection_for(parents, scales=(1.0, 1.0, 1.5)) -> MotionCollection:
+def collection_for(parents, scales=(1.0, 1.0, 1.5), frames: int = 130) -> MotionCollection:
     return MotionCollection(
         topology=SkeletonTopology(parents=torch.tensor(parents)),
-        motions=[clip(len(parents), scale, seed) for seed, scale in enumerate(scales)],
+        motions=[clip(len(parents), scale, seed, frames) for seed, scale in enumerate(scales)],
     )
 
 
@@ -248,6 +249,98 @@ class TestData:
             assert sorted(index for batch in batches for index in batch) == list(range(len(train)))
             for batch in batches:
                 assert len({train[index]["motion"].shape for index in batch}) == 1
+
+    BALANCED = {
+        # 3 clips of 8 windows over 2 banks: 18 training windows at a 25 % holdout.
+        "big": lambda: collection_for(AMASS_PARENTS, frames=300),
+        # 1 clip each, 6 training windows; "other" shares big's topology.
+        "small": lambda: collection_for(CMU_PARENTS, scales=(1.0,), frames=300),
+        "other": lambda: collection_for(AMASS_PARENTS, scales=(2.0,), frames=300),
+    }
+
+    def balanced_splits(self, monkeypatch, balance):
+        class Balanced:
+            def __init__(self, name):
+                self.collection = TestData.BALANCED[name]()
+
+            def load(self):
+                return self.collection
+
+        monkeypatch.setattr("motion_retargeting.methods.dmp.data.build_adapter", Balanced)
+        params = {"holdout_percent": 25, "balance_sources": balance}
+        return build_dmp_splits({"sources": ["big", "small", "other"], "params": params})
+
+    def test_balanced_sources_each_draw_as_many_windows_as_the_largest(self, monkeypatch):
+        torch.manual_seed(0)
+        train, _ = self.balanced_splits(monkeypatch, balance=True)
+
+        assert type(train) is BalancedDMPDataset
+        assert train.training_windows == {"big": 18, "small": 6, "other": 6}
+        assert train.samples_per_source == 18 and len(train) == 3 * 18
+        for epoch in range(2):
+            SkeletonBatchSampler(train, batch_size=4).__iter__()  # Every epoch draws afresh.
+            drawn = [
+                skeleton.clips.sources[clips].tolist() for skeleton, (clips, _) in zip(train.skeletons, train.drawn)
+            ]
+            assert sorted(sum(drawn, [])) == [0] * 18 + [1] * 18 + [2] * 18
+
+    def test_balanced_windows_start_at_random_frames_of_the_training_frames_only(self, monkeypatch):
+        torch.manual_seed(0)
+        train, holdout = self.balanced_splits(monkeypatch, balance=True)
+        starts = []
+
+        for skeleton, (clips, frames), held in zip(train.skeletons, train.drawn, holdout.skeletons):
+            info = skeleton.clips
+            for clip, start in zip(clips.tolist(), frames.tolist()):
+                # Within the clip's frames before its first held-out window, which no window reaches.
+                assert 0 <= start and start + 64 <= info.ends[clip]
+                held_starts = held.clips.window_starts[held.clips.window_clips == clip]
+                assert all(start + 64 <= first for first in held_starts.tolist())
+                starts.append(start)
+
+        # A clip's training frames end where its first held-out window starts: big's second clip after 4 of its
+        # bank's 16 windows, the single-clip banks after 6 of their 8; big's first clip trains whole.
+        assert [skeleton.clips.ends.tolist() for skeleton in train.skeletons] == [[300, 128, 192, 192], [192]]
+
+        # Not the stride grid: the starts fall anywhere.
+        assert any(start % 32 for start in starts)
+
+        # A drawn window is its clip's rows there, normalized with the bank's fixed-window statistics.
+        skeleton, (clips, frames) = train.skeletons[0], train.drawn[0]
+        bank = skeleton.clips.banks[clips[0]]
+        rows = skeleton.clips.rows[clips[0]][frames[0]:frames[0] + 64]
+        assert torch.equal(train[0]["motion"], (rows - skeleton.mean[bank]) / skeleton.std[bank])
+        assert train[0]["bank_id"] == bank
+
+    def test_balanced_draws_follow_the_seed_and_change_every_epoch(self, monkeypatch):
+        draws = []
+        for _ in range(2):
+            torch.manual_seed(3)
+            train, _ = self.balanced_splits(monkeypatch, balance=True)
+            first = [frames.clone() for _, frames in train.drawn]
+            list(SkeletonBatchSampler(train, batch_size=4))
+            draws.append((first, [frames.clone() for _, frames in train.drawn]))
+
+        (first, second), (again, again_second) = draws
+        assert all(torch.equal(a, b) for a, b in zip(first, again))
+        assert all(torch.equal(a, b) for a, b in zip(second, again_second))
+        assert not all(torch.equal(a, b) for a, b in zip(first, second))
+
+    def test_balancing_leaves_the_holdout_and_statistics_and_its_absence_changes_nothing(self, monkeypatch):
+        torch.manual_seed(0)
+        on_train, on_holdout = self.balanced_splits(monkeypatch, balance=True)
+        off_train, off_holdout = self.balanced_splits(monkeypatch, balance=False)
+
+        assert type(off_train) is DMPDataset and type(off_holdout) is DMPDataset and type(on_holdout) is DMPDataset
+        for on, off in zip(on_holdout.skeletons + on_train.skeletons, off_holdout.skeletons + off_train.skeletons):
+            for name in ("motion", "bank_ids", "offsets", "mean", "std"):
+                assert torch.equal(getattr(on, name), getattr(off, name)), name
+        assert [len(dataset) for dataset in (on_holdout, off_holdout)] == [len(off_holdout)] * 2
+
+        # Without the flag: the fixed training windows, every one once per epoch, and no rows kept.
+        assert len(off_train) == 18 + 6 + 6 and len(SkeletonBatchSampler(off_train, batch_size=4)) == 6 + 2
+        assert all(skeleton.clips.rows is None for skeleton in off_train.skeletons)
+        assert torch.equal(off_train[0]["motion"], off_train.skeletons[0][0]["motion"])
 
     @pytest.mark.parametrize("parents", [AMASS_PARENTS, CMU_PARENTS])
     def test_world_positions_are_the_joint_forward_kinematics_of_the_rows(self, parents):
