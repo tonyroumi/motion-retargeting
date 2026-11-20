@@ -128,7 +128,7 @@ def fit_statistics(motion: torch.Tensor, bank_ids: torch.Tensor, num_banks: int)
         if windows.shape[0] * windows.shape[1] < 2:
             raise ValueError(
                 f"Skeleton bank {bank} has {windows.shape[0]} window(s) of {motion.shape[1]} frame(s) to fit its "
-                f"statistics on; a std needs at least two frames. Give the bank more windows or lower holdout_percent."
+                f"statistics on; a std needs at least two frames."
             )
         mean[bank] = windows.mean(dim=(0, 1))
         bank_std = windows.var(dim=(0, 1)).sqrt()
@@ -191,13 +191,14 @@ def build_from_collections(collections: List[MotionCollection], config: SANDataC
 
 def split_holdout(dataset: SANMotionDataset, holdout_percent: int = 5) -> Tuple[SANMotionDataset, SANMotionDataset]:
     """
-    (train, holdout): each bank's first windows, in order, train; only training samples are augmented.
+    (train, holdout): each bank's first windows, in order, train (at least one); only training samples are augmented.
     Both are normalized with statistics fit on the training windows alone; the holdout never contributes.
     """
     train_indices, holdout_indices = [], []
     for bank in range(dataset.num_banks):
         indices = (dataset.bank_ids == bank).nonzero().flatten()
-        num_train = indices.shape[0] * (100 - holdout_percent) // 100
+        # Every bank keeps at least one training window: a single-window bank holds nothing out.
+        num_train = max(1, indices.shape[0] * (100 - holdout_percent) // 100)
         train_indices.append(indices[:num_train])
         holdout_indices.append(indices[num_train:])
 

@@ -157,10 +157,18 @@ class TestData:
         changed_train, _ = split_holdout(dataset, holdout_percent=34)
         assert torch.equal(changed_train.mean, train.mean) and torch.equal(changed_train.std, train.std)
 
-    def test_a_bank_without_training_windows_is_rejected(self):
+    def test_a_single_window_bank_trains_on_its_window(self):
         dataset = build_from_collections([collection_for(CMU_PARENTS)], DMPDataConfig())
-        with pytest.raises(ValueError, match="Skeleton bank 0 has 0 window"):
-            split_holdout(dataset, holdout_percent=100)
+        dataset = dataset.subset(torch.tensor([0, 1, 2, 3, 4, 5, 6]))
+        train, holdout = split_holdout(dataset, holdout_percent=5)
+        assert torch.equal(train.motion[train.bank_ids == 1], dataset.motion[6:])
+        assert (holdout.bank_ids != 1).all()
+        assert torch.isfinite(train.mean).all() and torch.isfinite(train.std).all()
+
+    def test_a_bank_without_windows_is_rejected(self):
+        dataset = build_from_collections([collection_for(CMU_PARENTS)], DMPDataConfig())
+        with pytest.raises(ValueError, match="Skeleton bank 2 has 0 window"):
+            fit_statistics(dataset.motion, dataset.bank_ids, dataset.num_banks + 1)
 
     def test_a_group_must_share_one_topology(self):
         with pytest.raises(ValueError, match="one skeleton topology"):

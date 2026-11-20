@@ -176,9 +176,19 @@ class TestHoldout:
         assert torch.equal(changed_train.mean, train.mean) and torch.equal(changed_train.std, train.std)
         assert torch.equal(changed_holdout.mean, train.mean)
 
-    def test_a_bank_without_training_windows_is_rejected(self):
-        with pytest.raises(ValueError, match="Skeleton bank 0 has 0 window"):
-            split_holdout(self.make_dataset(), 100)
+    def test_a_single_window_bank_trains_on_its_window(self):
+        dataset = self.make_dataset()
+        lone = (dataset.bank_ids == 1).nonzero().flatten()[:1]
+        keep = torch.cat([(dataset.bank_ids == 0).nonzero().flatten(), lone])
+        train, holdout = split_holdout(dataset.subset(keep, augment=False), 5)
+        assert torch.equal(train.motion[train.bank_ids == 1], dataset.motion[lone])
+        assert (holdout.bank_ids != 1).all()
+        assert torch.isfinite(train.mean).all() and torch.isfinite(train.std).all()
+
+    def test_a_bank_without_windows_is_rejected(self):
+        dataset = self.make_dataset()
+        with pytest.raises(ValueError, match="Skeleton bank 2 has 0 window"):
+            fit_statistics(dataset.motion, dataset.bank_ids, dataset.num_banks + 1)
 
     def test_only_training_samples_reverse_in_time(self):
         dataset = self.make_dataset()
