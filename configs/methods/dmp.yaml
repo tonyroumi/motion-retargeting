@@ -16,6 +16,9 @@ dataset:
     # true: every source supplies as many training windows per epoch as the largest, drawn afresh each epoch at
     # random start frames of its clips' training frames. The holdout and the statistics are unchanged.
     balance_sources: false
+    # The probability that a training window is played backwards each time it is fetched (0 never). The holdout
+    # never is, and the statistics are those of the unreversed training windows.
+    reverse_probability: 0.5
 
 method:
   # DMP is the only method, and the default when no name is given.

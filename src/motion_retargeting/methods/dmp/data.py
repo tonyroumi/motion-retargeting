@@ -19,6 +19,10 @@ stacks windows of one topology, since topologies differ in their number of rows 
 
 With `balance_sources`, the training windows are drawn afresh every epoch instead (`BalancedDMPDataset`): as many
 from every source as the source with the most training windows has, at random start frames of its training frames.
+
+With `reverse_probability`, every training window is played backwards (all of its rows' frames in reverse order)
+with that probability each time it is fetched; the holdout never is, and the statistics are those of the fixed,
+unreversed training windows.
 """
 
 from __future__ import annotations
@@ -49,6 +53,8 @@ class DMPDataConfig:
     # Every source supplies as many training windows per epoch as the largest, drawn at random starts
     # (see `BalancedDMPDataset`); the holdout and the statistics stay as they are.
     balance_sources: bool = False
+    # The probability that a training window is reversed in time each time it is fetched; 0 never reverses.
+    reverse_probability: float = 0.5
 
 
 def to_rows(joint_rotations: torch.Tensor, root_position: torch.Tensor) -> torch.Tensor:
@@ -274,8 +280,15 @@ class DMPDataset(Dataset):
     topology's dataset, its "bank_id" the bank's number in the domain.
     """
 
-    def __init__(self, skeletons: List[DMPMotionDataset], source_names: Optional[List[str]] = None):
+    def __init__(
+        self,
+        skeletons: List[DMPMotionDataset],
+        source_names: Optional[List[str]] = None,
+        reverse_probability: float = 0.0,
+    ):
         self.skeletons = skeletons
+        # Set on the training split only (see `DMPDataConfig.reverse_probability`).
+        self.reverse_probability = reverse_probability
         # The config's data sources, which `Clips.sources` index.
         self.source_names = source_names
         # Each topology's first bank, in the numbering of the domain.
@@ -322,11 +335,17 @@ class DMPDataset(Dataset):
     def __len__(self) -> int:
         return sum(self.sizes())
 
+    def augment(self, motion: torch.Tensor) -> torch.Tensor:
+        """ [W, J + 1, 4] -> the window reversed in time with probability `reverse_probability`, drawn from torch's global random state. """
+        if self.reverse_probability > 0 and torch.rand(()) < self.reverse_probability:
+            return motion.flip(0)
+        return motion
+
     def __getitem__(self, idx: int) -> Dict[str, torch.Tensor]:
         starts = self.window_starts
         skeleton = bisect.bisect_right(starts, idx) - 1
         item = self.skeletons[skeleton][idx - starts[skeleton]]
-        return {"motion": item["motion"], "bank_id": item["bank_id"] + self.bank_starts[skeleton]}
+        return {"motion": self.augment(item["motion"]), "bank_id": item["bank_id"] + self.bank_starts[skeleton]}
 
 
 class BalancedDMPDataset(DMPDataset):
@@ -341,8 +360,14 @@ class BalancedDMPDataset(DMPDataset):
     drawn from the holdout.
     """
 
-    def __init__(self, skeletons: List[DMPMotionDataset], window: int, source_names: Optional[List[str]] = None):
-        super().__init__(skeletons, source_names)
+    def __init__(
+        self,
+        skeletons: List[DMPMotionDataset],
+        window: int,
+        source_names: Optional[List[str]] = None,
+        reverse_probability: float = 0.0,
+    ):
+        super().__init__(skeletons, source_names, reverse_probability)
         self.window = window
 
         counts: Dict[int, int] = {}
@@ -392,7 +417,8 @@ class BalancedDMPDataset(DMPDataset):
 
         bank = skeleton.clips.banks[clip]
         motion = skeleton.clips.rows[clip][start:start + self.window]
-        return {"motion": (motion - skeleton.mean[bank]) / skeleton.std[bank], "bank_id": bank + self.bank_starts[index]}
+        motion = (motion - skeleton.mean[bank]) / skeleton.std[bank]
+        return {"motion": self.augment(motion), "bank_id": bank + self.bank_starts[index]}
 
 
 class SkeletonBatchSampler(Sampler[List[int]]):
@@ -426,7 +452,8 @@ def build_dmp_splits(dataset_cfg: Dict[str, Any]) -> Tuple[DMPDataset, DMPDatase
     (train, holdout) from the `dataset` section of the config: `sources`, every data source of the one motion
     domain, and `params` (`DMPDataConfig`). Sources of the same skeleton topology share its dataset, and the
     topologies come in the order of the sources that first have them. With `balance_sources` the training split is a
-    `BalancedDMPDataset`; the holdout is the same either way.
+    `BalancedDMPDataset`; the holdout is the same either way. Only the training split reverses windows
+    (`reverse_probability`).
     """
     config = DMPDataConfig(**(dataset_cfg.get("params") or {}))
 
@@ -454,9 +481,9 @@ def build_dmp_splits(dataset_cfg: Dict[str, Any]) -> Tuple[DMPDataset, DMPDatase
     share_root_statistics(train_datasets)
 
     if not config.balance_sources:
-        return DMPDataset(train_datasets, sources), DMPDataset(holdout_datasets, sources)
+        return DMPDataset(train_datasets, sources, config.reverse_probability), DMPDataset(holdout_datasets, sources)
 
-    train = BalancedDMPDataset(train_datasets, config.sequence_length, sources)
+    train = BalancedDMPDataset(train_datasets, config.sequence_length, sources, config.reverse_probability)
     for name, count in train.training_windows.items():
         print(f"[DMPData] balance_sources: {name}: {count} training windows -> {train.samples_per_source} random windows per epoch")
     return train, DMPDataset(holdout_datasets, sources)

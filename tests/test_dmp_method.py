@@ -5,6 +5,7 @@ source, the shared model, the objective, checkpoints and registration.
 
 from __future__ import annotations
 
+import bisect
 import math
 
 import runpy
@@ -128,6 +129,12 @@ class Source:
 
     def load(self):
         return self.collection
+
+
+def unaugmented(dataset: DMPDataset, index: int) -> torch.Tensor:
+    """ The window `index` of a fixed-window `DMPDataset`, as its topology's dataset normalizes it. """
+    skeleton = bisect.bisect_right(dataset.window_starts, index) - 1
+    return dataset.skeletons[skeleton][index - dataset.window_starts[skeleton]]["motion"]
 
 
 class TestData:
@@ -356,7 +363,7 @@ class TestData:
         "other": lambda: collection_for(AMASS_PARENTS, scales=(2.0,), frames=300),
     }
 
-    def balanced_splits(self, monkeypatch, balance):
+    def balanced_splits(self, monkeypatch, balance, reverse_probability=0.0):
         class Balanced:
             def __init__(self, name):
                 self.collection = TestData.BALANCED[name]()
@@ -365,7 +372,8 @@ class TestData:
                 return self.collection
 
         monkeypatch.setattr("motion_retargeting.methods.dmp.data.build_adapter", Balanced)
-        params = {"holdout_percent": 25, "balance_sources": balance}
+        # Unreversed by default: these tests read exact windows.
+        params = {"holdout_percent": 25, "balance_sources": balance, "reverse_probability": reverse_probability}
         return build_dmp_splits({"sources": ["big", "small", "other"], "params": params})
 
     def test_balanced_sources_each_draw_as_many_windows_as_the_largest(self, monkeypatch):
@@ -439,6 +447,50 @@ class TestData:
         assert len(off_train) == 18 + 6 + 6 and len(SkeletonBatchSampler(off_train, batch_size=4)) == 6 + 2
         assert all(skeleton.clips.rows is None for skeleton in off_train.skeletons)
         assert torch.equal(off_train[0]["motion"], off_train.skeletons[0][0]["motion"])
+
+    @pytest.mark.parametrize("balance", [False, True])
+    def test_about_half_of_the_training_fetches_are_reversed_and_validation_never(self, monkeypatch, balance):
+        torch.manual_seed(0)
+        train, holdout = self.balanced_splits(monkeypatch, balance, reverse_probability=0.5)
+        reference, _ = self.balanced_splits(monkeypatch, balance)
+        assert train.reverse_probability == 0.5 and holdout.reverse_probability == 0.0
+        if balance:  # The same drawn windows, unreversed.
+            reference.drawn = train.drawn
+
+        reversed_count, fetches = 0, 2000
+        for draw in range(fetches):
+            index = draw % len(train)
+            motion, plain = train[index]["motion"], reference[index]["motion"]
+            if torch.equal(motion, plain.flip(0)) and not torch.equal(motion, plain):
+                reversed_count += 1
+            else:
+                assert torch.equal(motion, plain)
+        assert 0.45 < reversed_count / fetches < 0.55
+
+        # Validation windows are never reversed, and the statistics do not change.
+        for index in range(len(holdout)):
+            assert torch.equal(holdout[index]["motion"], unaugmented(holdout, index))
+        for ours, theirs in zip(train.skeletons, reference.skeletons):
+            assert torch.equal(ours.mean, theirs.mean) and torch.equal(ours.std, theirs.std)
+
+    def test_probability_zero_is_as_before(self, monkeypatch):
+        torch.manual_seed(0)
+        train, _ = self.balanced_splits(monkeypatch, False, reverse_probability=0.0)
+        state = torch.get_rng_state()
+        for index in range(len(train)):
+            assert torch.equal(train[index]["motion"], unaugmented(train, index))
+        # No random draw is spent either.
+        assert torch.equal(torch.get_rng_state(), state)
+
+    @pytest.mark.parametrize("parents", [AMASS_PARENTS, CMU_PARENTS])
+    def test_a_reversed_window_is_the_time_reversed_motion(self, parents):
+        """ Its forward kinematics are those of the original window, time-reversed. """
+        motion = clip(len(parents), seed=3, frames=16)
+        rows = to_rows(motion.joint_rotations, motion.root_position)[None]
+        offsets = motion.offsets[None]
+        forward = world_positions(rows, offsets, torch.tensor(parents))
+        backward = world_positions(rows.flip(1), offsets, torch.tensor(parents))
+        assert torch.equal(backward, forward.flip(1))
 
     @pytest.mark.parametrize("parents", [AMASS_PARENTS, CMU_PARENTS])
     def test_world_positions_are_the_joint_forward_kinematics_of_the_rows(self, parents):
