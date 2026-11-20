@@ -5,8 +5,8 @@ source, the shared model, the objective, checkpoints and registration.
 
 from __future__ import annotations
 
-import re
 import runpy
+from dataclasses import replace
 import sys
 from pathlib import Path
 
@@ -712,16 +712,49 @@ class TestTraining:
         for name, parameter in method.model.named_parameters():
             assert torch.equal(parameter, before[name])
 
-    def test_visualize_writes_one_animation_of_the_first_samples_retarget(self, tmp_path):
-        method = make_method()
+    def test_visualize_writes_one_animation_per_pair_of_different_sources(self, tmp_path, monkeypatch):
+        torch.manual_seed(0)
+        # amass and tall share AMASS's topology, one bank each; cmu has CMU's two.
+        spec = replace(make_spec(), sources=("amass", "cmu", "tall"), bank_sources=torch.tensor([0, 2, 1, 1]))
+        method = make_method(spec)
         method.eval()
 
-        batch = make_batch(method.domain_spec, skeleton=1, window=16)
-        method.visualize(batch, tmp_path)
+        drawn = {}
+        monkeypatch.setattr(
+            "motion_retargeting.methods.dmp.method.visualize_motion",
+            lambda positions, parent_indices, fps, save_path: drawn.update({save_path.name: (positions, parent_indices)}),
+        )
+        samples = [
+            {"motion": torch.randn(1, 16, 23, 4), "bank_id": torch.tensor([0]), "source": torch.tensor([0])},
+            {"motion": torch.randn(1, 16, 25, 4), "bank_id": torch.tensor([3]), "source": torch.tensor([1])},
+            {"motion": torch.randn(1, 16, 23, 4), "bank_id": torch.tensor([1]), "source": torch.tensor([2])},
+        ]
+        method.visualize(samples, tmp_path)
 
-        name, = [path.name for path in tmp_path.iterdir()]
-        source, target = map(int, re.fullmatch(r"bank_(\d+)_to_bank_(\d+)\.gif", name).groups())
-        assert source == batch["bank_id"][0].item() and 0 <= target < method.domain_spec.num_banks
+        assert sorted(drawn) == sorted(
+            f"{source}_to_{destination}.gif" for source in spec.sources for destination in spec.sources if source != destination
+        )
+        joints = {"amass": AMASS_PARENTS, "tall": AMASS_PARENTS, "cmu": CMU_PARENTS}
+        for name, (positions, parents) in drawn.items():
+            source, destination = name[:-len(".gif")].split("_to_")
+            # The source's skeleton on the left, the destination's on the right, half a metre beyond it along X.
+            left, right = len(joints[source]), len(joints[destination])
+            assert parents[:left] == joints[source] and len(parents) == positions.shape[1] == left + right
+            assert parents[left:] == [parent + left if parent >= 0 else -1 for parent in joints[destination]]
+            assert positions[:, left:, 0].min() >= positions[:, :left, 0].max() + 0.5 - 1e-4
+
+        # Onto a bank of the destination source: tall's only bank, AMASS's bank 1.
+        positions, _ = drawn["cmu_to_tall.gif"]
+        right = positions[:, 24:]
+        parents = torch.tensor(AMASS_PARENTS[1:])
+        lengths = torch.linalg.vector_norm(right[:, 1:] - right[:, parents], dim=-1)
+        expected = torch.linalg.vector_norm(spec.skeletons[0].offsets[1, 1:], dim=-1)
+        assert torch.allclose(lengths, expected.expand_as(lengths), atol=1e-4)
+
+        # A source without a sample has no routes from it; one to it is still drawn.
+        drawn.clear()
+        method.visualize(samples[1:], tmp_path)
+        assert sorted(drawn) == ["cmu_to_amass.gif", "cmu_to_tall.gif", "tall_to_amass.gif", "tall_to_cmu.gif"]
 
 
 class TestCheckpoints:
@@ -808,6 +841,21 @@ class TestRegistration:
                 assert batch["motion"].shape[2] == method.domain_spec.skeletons[skeletons[0]].num_joints + 1
         metrics = method.train_step(next(iter(trainer.train_loader)))
         assert all(value == value for value in metrics.values())
+
+    def test_validation_visualizes_every_pair_of_different_sources(self, tmp_path, monkeypatch):
+        params = {"sequence_length": 16, "stride": 8}
+        trainer = self.run_train_script(tmp_path, monkeypatch, edit=lambda cfg: cfg["dataset"]["params"].update(params))
+        sources = ["amass", "cmu", "bandai", "lafan1"]
+        assert trainer.method.domain_spec.sources == tuple(sources)
+
+        # The validation data hands the method one sample of every source.
+        samples = trainer.val_loader.dataset.first_samples()
+        assert [int(sample["source"]) for sample in samples] == [0, 1, 2, 3]
+
+        trainer.visualize(tmp_path / "epoch_1")
+        assert sorted(path.name for path in (tmp_path / "epoch_1").iterdir()) == sorted(
+            f"{source}_to_{destination}.gif" for source in sources for destination in sources if source != destination
+        )
 
     def test_dmp_is_the_default_method(self, tmp_path, monkeypatch):
         trainer = self.run_train_script(tmp_path, monkeypatch, edit=lambda cfg: cfg["method"].pop("name"))

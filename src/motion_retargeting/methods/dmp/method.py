@@ -340,41 +340,59 @@ class DMPMethod(RetargetingMethod):
     @torch.no_grad()
     def visualize(
         self,
-        batch: Dict[str, torch.Tensor],
+        batch: List[Dict[str, torch.Tensor]],
         save_dir: str | Path,
         fps: float = 30.0,
     ) -> None:
         """
-        Save one animation of the batch's first sample: its motion (left) next to its retarget onto a drawn bank
-        (right), both in world positions, as "bank_<source>_to_bank_<target>.gif" in `save_dir`, with the banks
-        numbered in the domain.
+        Save one animation per ordered pair of different data sources: the source's sample (left) next to it
+        retargeted onto a bank of the destination source, drawn at random (right), both in world positions, as
+        "<source>_to_<destination>.gif" in `save_dir`. Routes from a source to itself are skipped.
+
+        batch: one batch of one sample per source, {"motion", "bank_id", "source"} (see `DMPDataset.first_samples`);
+        a source without a sample has no routes from it. Without the domain's sources there is nothing to pair.
         """
         save_dir = Path(save_dir)
         save_dir.mkdir(parents=True, exist_ok=True)
 
-        state = self.forward_state({key: value[:1] for key, value in batch.items()})
-        source, (route,) = state.source, state.routes
-        domain = self.domain_spec
+        domain, model = self.domain_spec, self.model
+        if domain.bank_sources is None:
+            return
+        bank_sources = domain.bank_sources.to(self.device)
+        stages = [skeleton_graph(skeleton.parents.tolist(), self.device).stages for skeleton in domain.skeletons]
 
-        left = self.world_positions(source.skeleton, source.motion, source.bank_ids)[0]
-        right = self.world_positions(route.skeleton, route.fake, route.target_ids)[0]
-        # Half a metre beyond the source, along X.
-        shift = (left[..., 0].max() - right[..., 0].min() + 0.5).item()
-        right = right + right.new_tensor([shift, 0.0, 0.0])
+        for sample in batch:
+            source = int(sample["source"][0])
+            (skeleton,), bank_ids = domain.locate(sample["bank_id"][:1])
+            skeleton, spec, motion = int(skeleton), domain.skeletons[int(skeleton)], sample["motion"][:1]
 
-        parents = domain.skeletons[source.skeleton].parents.tolist() + [
-            parent + left.shape[1] if parent >= 0 else -1
-            for parent in domain.skeletons[route.skeleton].parents.tolist()
-        ]
-        first_bank = lambda skeleton: sum(spec.num_banks for spec in domain.skeletons[:skeleton])
-        source_bank = first_bank(source.skeleton) + int(source.bank_ids[0])
-        target_bank = first_bank(route.skeleton) + int(route.target_ids[0])
-        visualize_motion(
-            torch.cat([left, right], dim=1),
-            parent_indices=parents,
-            fps=fps,
-            save_path=save_dir / f"bank_{source_bank}_to_bank_{target_bank}.gif",
-        )
+            offset_features = model.encode_offsets(spec.offsets[bank_ids], stages[skeleton])
+            latent = model.encode(motion, stages[skeleton], offset_features)
+            left = self.world_positions(skeleton, motion, bank_ids)[0]
+
+            for destination, name in enumerate(domain.sources):
+                banks = (bank_sources == destination).nonzero().flatten()
+                if destination == source or banks.numel() == 0:
+                    continue
+                (target,), target_ids = domain.locate(banks[torch.randint(banks.numel(), (1,), device=self.device)])
+                target, target_spec = int(target), domain.skeletons[int(target)]
+
+                target_features = model.encode_offsets(target_spec.offsets[target_ids], stages[target])
+                fake = model.decode(latent, stages[target], target_features)
+                right = self.world_positions(target, fake, target_ids)[0]
+                # Half a metre beyond the source, along X.
+                shift = (left[..., 0].max() - right[..., 0].min() + 0.5).item()
+                right = right + right.new_tensor([shift, 0.0, 0.0])
+
+                parents = spec.parents.tolist() + [
+                    parent + left.shape[1] if parent >= 0 else -1 for parent in target_spec.parents.tolist()
+                ]
+                visualize_motion(
+                    torch.cat([left, right], dim=1),
+                    parent_indices=parents,
+                    fps=fps,
+                    save_path=save_dir / f"{domain.sources[source]}_to_{name}.gif",
+                )
 
     def checkpoint_metadata(self) -> Dict[str, Any]:
         """

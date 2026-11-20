@@ -128,9 +128,16 @@ class Trainer:
 
     @torch.no_grad()
     def visualize(self, save_dir: Path) -> None:
-        """ Let the method save visualizations of the first validation batch into `save_dir`. """
+        """
+        Let the method save visualizations into `save_dir` of the first validation sample of every data source, when
+        the validation dataset offers them (`first_samples`), or else of the first validation batch.
+        """
         self.method.eval()
-        batch = move_to_device(next(iter(self.val_loader)), self.device)
+        dataset = getattr(self.val_loader, "dataset", None)
+        if hasattr(dataset, "first_samples"):
+            batch = move_to_device(dataset.first_samples(), self.device)
+        else:
+            batch = move_to_device(next(iter(self.val_loader)), self.device)
         self.method.visualize(batch, save_dir)
 
     def save_checkpoint(

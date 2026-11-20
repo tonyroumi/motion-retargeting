@@ -243,8 +243,10 @@ class DMPDataset(Dataset):
     topology's dataset, its "bank_id" the bank's number in the domain.
     """
 
-    def __init__(self, skeletons: List[DMPMotionDataset]):
+    def __init__(self, skeletons: List[DMPMotionDataset], source_names: Optional[List[str]] = None):
         self.skeletons = skeletons
+        # The config's data sources, which `Clips.sources` index.
+        self.source_names = source_names
         # Each topology's first bank, in the numbering of the domain.
         self.bank_starts = [0]
         for skeleton in skeletons[:-1]:
@@ -264,6 +266,23 @@ class DMPDataset(Dataset):
 
     def resample(self) -> None:
         """ Draw this epoch's windows (`SkeletonBatchSampler` calls it per epoch). Fixed windows need none. """
+
+    def first_samples(self) -> List[Dict[str, torch.Tensor]]:
+        """
+        The first window of every data source that has one, in the order of the sources, each as a batch of one with
+        its "source", the index into `source_names`.
+        """
+        samples, offset = {}, 0
+        for skeleton, size in zip(self.skeletons, self.sizes()):
+            if skeleton.clips is not None:
+                window_sources = skeleton.clips.sources[skeleton.clips.window_clips]
+                for source in window_sources.unique().tolist():
+                    if source not in samples:
+                        index = offset + int((window_sources == source).nonzero()[0])
+                        samples[source] = {key: value[None] for key, value in self[index].items()}
+                        samples[source]["source"] = torch.tensor([source])
+            offset += size
+        return [samples[source] for source in sorted(samples)]
 
     @property
     def num_banks(self) -> int:
@@ -292,7 +311,7 @@ class BalancedDMPDataset(DMPDataset):
     """
 
     def __init__(self, skeletons: List[DMPMotionDataset], window: int, source_names: Optional[List[str]] = None):
-        super().__init__(skeletons)
+        super().__init__(skeletons, source_names)
         self.window = window
 
         counts: Dict[int, int] = {}
@@ -402,9 +421,9 @@ def build_dmp_splits(dataset_cfg: Dict[str, Any]) -> Tuple[DMPDataset, DMPDatase
         holdout_datasets.append(holdout)
 
     if not config.balance_sources:
-        return DMPDataset(train_datasets), DMPDataset(holdout_datasets)
+        return DMPDataset(train_datasets, sources), DMPDataset(holdout_datasets, sources)
 
     train = BalancedDMPDataset(train_datasets, config.sequence_length, sources)
     for name, count in train.training_windows.items():
         print(f"[DMPData] balance_sources: {name}: {count} training windows -> {train.samples_per_source} random windows per epoch")
-    return train, DMPDataset(holdout_datasets)
+    return train, DMPDataset(holdout_datasets, sources)

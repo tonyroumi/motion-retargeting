@@ -5,7 +5,7 @@ DMP configuration.
 from __future__ import annotations
 
 from dataclasses import dataclass, field, replace
-from typing import TYPE_CHECKING, Any, Dict, Tuple
+from typing import TYPE_CHECKING, Any, Dict, Optional, Tuple
 
 import torch
 
@@ -48,6 +48,9 @@ class DomainSpec:
     `skeletons[1]`, and so on.
     """
     skeletons: Tuple[SkeletonSpec, ...]
+    # The data sources, and each bank's source as an index into them, [K] (for visualizing per source).
+    sources: Tuple[str, ...] = ()
+    bank_sources: Optional[torch.Tensor] = None
 
     @property
     def num_banks(self) -> int:
@@ -69,7 +72,17 @@ class DomainSpec:
 
     @classmethod
     def from_dataset(cls, dataset: DMPDataset) -> DomainSpec:
-        return cls(skeletons=tuple(SkeletonSpec.from_dataset(skeleton) for skeleton in dataset.skeletons))
+        skeletons = tuple(SkeletonSpec.from_dataset(skeleton) for skeleton in dataset.skeletons)
+        if dataset.source_names is None or any(skeleton.clips is None for skeleton in dataset.skeletons):
+            return cls(skeletons=skeletons)
+
+        # A bank's source is its first clip's.
+        bank_sources = [
+            int(skeleton.clips.sources[(skeleton.clips.banks == bank).nonzero()[0]])
+            for skeleton in dataset.skeletons
+            for bank in range(skeleton.num_banks)
+        ]
+        return cls(skeletons=skeletons, sources=tuple(dataset.source_names), bank_sources=torch.tensor(bank_sources))
 
 
 @dataclass
