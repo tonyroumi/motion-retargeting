@@ -1,5 +1,5 @@
 """
-Retarget motion between the data sources of a trained DMP checkpoint, for one or every ordered pair of them.
+Retarget motion with a trained DMP checkpoint between data sources, for one or every ordered pair of them.
 
 DMP has one motion domain made of every data source of the config; a source's skeletons are its skeleton banks.
 For each (source, target) pair a motion of the source is encoded on its own bank and decoded onto bank
@@ -30,23 +30,43 @@ Each .npz (plain arrays, loadable with `numpy.load` without pickle) holds:
     offsets            [J, 3]        the skeleton bank's offsets used by FK, metres
     fps, role ("original" / "retargeted"),
     data_source, bank_id             this motion's data source and its bank, numbered across the whole domain as
-                                     the checkpoint numbers them; source_bank_index / target_bank_index number a
-                                     bank among its own data source's banks
+                                     the checkpoint numbers them, or -1 for a bank the checkpoint was not trained
+                                     on; source_bank_index / target_bank_index number a bank among its own data
+                                     source's banks (for an untrained source: its clips' distinct offsets, in
+                                     clip order)
     source_data_source, source_bank_id, source_bank_index,
     target_data_source, target_bank_id, target_bank_index,
     checkpoint_physical_units        the units of the checkpoint's offsets and positions ("metres")
 
-The source is one window of a dataset split (default: the first holdout window of the source data source), or
-with --clip one whole adapter clip of it, run in a single pass without window stitching: DMP's temporal layers
-are convolutions, whose receptive field is wider than a training window, so a clip's frames see real neighbors
-where a window's see reflect padding, and the two differ. A clip is resampled to the config's `target_fps` and
-trimmed to a multiple of the frames DMP's time-halving encoder stages need (4 for the default config).
+The source is one window of a dataset split (default: the first holdout window of the source data source), or one
+whole adapter clip of it (--clip with --index, --clip-index or --clip-name), run in a single pass without window
+stitching: DMP's temporal layers are convolutions, whose receptive field is wider than a training window, so a
+clip's frames see real neighbors where a window's see reflect padding, and the two differ. A clip is resampled to
+the config's `target_fps` and trimmed to a multiple of the frames DMP's time-halving encoder stages need (4 for the
+default config). --list-clips <source> prints the clips of any source.
+
+Any data source an adapter supports can be the source or the target, also one the checkpoint was not trained on
+(e.g. bandai with a checkpoint of amass and cmu): its motion always comes from a whole clip. DMP's networks are
+skeleton-agnostic, but its normalization is per skeleton bank, so a skeleton must pool onto the checkpoint's
+primitive graph, and statistics are never computed from the retargeted data: only the checkpoint's own trained
+statistics are used.
+  - A trained bank (same topology and offsets) uses its own statistics.
+  - An untrained bank of a trained topology uses that topology's trained statistics, pooled over its banks row by
+    row.
+  - An untrained topology has a different number of rows, so its statistics are pooled by row type over every
+    trained bank of every topology: all edge rows together, the global rotation row, and the global position row.
+A pooled mean is the mean of the banks' means, and a pooled std the std of that equal-weight mixture of banks; a
+std below the training pipeline's minimum is left unscaled, as in training. A notice names every source or target
+outside the checkpoint's training data.
 
 --config must window the data exactly as the checkpoint's training run did (same sources, sequence length,
 stride, frame rate): the script refuses a checkpoint whose banks or statistics differ.
 
     python scripts/retarget.py --config configs/methods/dmp.yaml --checkpoint <run>/checkpoints/final.pt \
         --output-dir outputs/retarget --source amass --target bandai
+    python scripts/retarget.py --list-clips bandai
+    python scripts/retarget.py --config <amass+cmu config> --checkpoint <run>/checkpoints/final.pt \
+        --output-dir outputs/retarget --source bandai --clip-name walk_normal_001 --target cmu
 """
 
 from __future__ import annotations
@@ -54,47 +74,77 @@ from __future__ import annotations
 import argparse
 import math
 from pathlib import Path
-from typing import Any, Dict, List, Tuple
+from typing import Any, Dict, List, NamedTuple, Optional, Tuple
 
 import numpy as np
 import torch
 import yaml
 
-from motion_retargeting.data.adapters.factory import build_adapter
+from motion_retargeting.data.adapters.factory import ADAPTERS, build_adapter
+from motion_retargeting.data.representations.motion import MotionCollection
 from motion_retargeting.data.visualization.visualize import visualize_motion
 from motion_retargeting.kinematics.quaternions import quat_normalize
 from motion_retargeting.methods.dmp.config import DMPConfig, DMPModelConfig, DomainSpec
-from motion_retargeting.methods.dmp.data import DMPDataConfig, DMPDataset, build_dmp_splits, resample_indices, to_rows
+from motion_retargeting.methods.dmp.data import (
+    MIN_STD, DMPDataConfig, DMPDataset, build_dmp_splits, resample_indices, to_rows,
+)
 from motion_retargeting.methods.dmp.graph import skeleton_graph
+from motion_retargeting.methods.dmp.kinematics import world_positions
 from motion_retargeting.methods.dmp.method import DMPMethod
 
 # DMP's offsets and FK positions are in metres (`config.SkeletonSpec`).
 PHYSICAL_UNITS = "metres"
+# The raw clip files of the adapters that do not list their own (`_files`), in the order they extract them.
+RAW_PATTERNS = {"amass": "*.npz", "cmu": "*.amc", "bandai": "*.bvh"}
+
+
+class Bank(NamedTuple):
+    """ One skeleton: its topology, offsets and the normalization statistics its motion rows use. """
+    source: str
+    parents: torch.Tensor  # [J]
+    offsets: torch.Tensor  # [J, 3]
+    mean: torch.Tensor     # [J + 1, 4]
+    std: torch.Tensor      # [J + 1, 4]
+    bank_id: int           # among the checkpoint's banks, or -1 for one it was not trained on
+    bank_index: int        # among its data source's banks
 
 
 def parse_args(argv=None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Retarget motion with a trained DMP checkpoint.")
-    parser.add_argument("--config", required=True, help="The training YAML the checkpoint was trained with")
-    parser.add_argument("--checkpoint", required=True, help="A checkpoint saved by the trainer (.pt)")
-    parser.add_argument("--output-dir", required=True, help="Created if missing; existing outputs are never overwritten")
-    parser.add_argument("--source", default="all", help="Source data source (e.g. amass), or 'all'")
-    parser.add_argument("--target", default="all", help="Target data source (e.g. bandai), or 'all'. With 'all' on "
-                        "either side, every ordered pair of different data sources is retargeted")
+    parser.add_argument("--config", help="The training YAML the checkpoint was trained with")
+    parser.add_argument("--checkpoint", help="A checkpoint saved by the trainer (.pt)")
+    parser.add_argument("--output-dir", help="Created if missing; existing outputs are never overwritten")
+    parser.add_argument("--source", default="all", help="Source data source (e.g. amass, any adapter's), or 'all' "
+                        "(the config's)")
+    parser.add_argument("--target", default="all", help="Target data source (e.g. bandai, any adapter's), or 'all'. "
+                        "With 'all' on either side, every ordered pair of different data sources is retargeted")
     parser.add_argument("--split", choices=("holdout", "train"), default="holdout", help="Split to take the window from")
     parser.add_argument("--index", type=int, default=0,
                         help="Window index among the source's windows in the split (with --clip: its clip index)")
     parser.add_argument("--clip", action="store_true", help="Retarget a whole adapter clip instead of one window")
+    parser.add_argument("--clip-index", type=int, help="Retarget this whole adapter clip of the source")
+    parser.add_argument("--clip-name", help="Retarget the whole adapter clip of this file name, stem or path")
+    parser.add_argument("--list-clips", metavar="SOURCE", help="Print the clips of a data source and exit")
     parser.add_argument("--target-bank", type=int, default=0, help="Skeleton bank of the target data source, among its own banks")
     parser.add_argument("--no-visualize", action="store_true", help="Skip the side-by-side GIF of every pair")
     parser.add_argument("--device", default="cpu")
-    return parser.parse_args(argv)
+    args = parser.parse_args(argv)
+    if args.list_clips is None:
+        missing = [flag for flag in ("config", "checkpoint", "output_dir") if getattr(args, flag) is None]
+        if missing:
+            parser.error("the following arguments are required: " + ", ".join(f"--{m.replace('_', '-')}" for m in missing))
+    return args
 
 
 def directions(sources: List[str], source: str, target: str) -> List[Tuple[str, str]]:
-    """ The (source, target) pairs to retarget: every ordered pair of different sources wherever 'all' is given. """
+    """
+    The (source, target) pairs to retarget: every ordered pair of different sources wherever 'all' is given.
+    'all' stands for the config's sources; a single source may be any adapter's.
+    """
+    known = sorted(set(sources) | set(ADAPTERS))
     for name, value in (("--source", source), ("--target", target)):
-        if value != "all" and value not in sources:
-            raise ValueError(f"{name} must be one of {sources} or 'all', got {value!r}")
+        if value != "all" and value not in known:
+            raise ValueError(f"{name} must be one of {known} or 'all', got {value!r}")
     if source != "all" and target != "all":
         return [(source, target)]
     return [
@@ -126,6 +176,129 @@ def source_banks(spec: DomainSpec, source: int) -> torch.Tensor:
     return (spec.bank_sources.cpu() == source).nonzero().flatten()
 
 
+def trained_bank(spec: DomainSpec, bank_id: int) -> Bank:
+    """ Bank `bank_id` of the checkpoint, with its own trained statistics. """
+    (skeleton,), (bank,) = spec.locate(torch.tensor([bank_id]))
+    skeleton_spec = spec.skeletons[int(skeleton)]
+    source = int(spec.bank_sources[bank_id])
+    return Bank(
+        source=spec.sources[source], parents=skeleton_spec.parents, offsets=skeleton_spec.offsets[bank].cpu(),
+        mean=skeleton_spec.mean[bank].cpu(), std=skeleton_spec.std[bank].cpu(), bank_id=bank_id,
+        # A bank shared by two sources (identical offsets) belongs to the one whose clip came first.
+        bank_index=source_banks(spec, source).tolist().index(bank_id),
+    )
+
+
+def pool(means: torch.Tensor, stds: torch.Tensor, dim: int) -> Tuple[torch.Tensor, torch.Tensor]:
+    """ Mean and std of the equal-weight mixture of the given (mean, std) entries along `dim`. """
+    mean = means.mean(dim=dim)
+    second = (stds ** 2 + means ** 2).mean(dim=dim)
+    std = (second - mean ** 2).clamp_min(0.0).sqrt()
+    return mean, torch.where(std < MIN_STD, torch.ones_like(std), std)
+
+
+def pooled_statistics(spec: DomainSpec, parents: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
+    """
+    Statistics [J + 1, 4] each for an untrained bank of topology `parents`, from the checkpoint's trained statistics
+    only: its topology's banks pooled row by row when the checkpoint has the topology, otherwise every trained
+    bank pooled by row type (the edge rows together, the global rotation row, the global position row).
+    """
+    for skeleton in spec.skeletons:
+        if torch.equal(skeleton.parents.cpu(), parents.cpu()):
+            return pool(skeleton.mean.cpu(), skeleton.std.cpu(), dim=0)
+
+    rows = []
+    for take in (lambda x: x[:, :-2].reshape(-1, 4), lambda x: x[:, -2], lambda x: x[:, -1]):
+        rows.append(pool(
+            torch.cat([take(skeleton.mean.cpu()) for skeleton in spec.skeletons]),
+            torch.cat([take(skeleton.std.cpu()) for skeleton in spec.skeletons]),
+            dim=0,
+        ))
+    (edge_mean, edge_std), (rotation_mean, rotation_std), (position_mean, position_std) = rows
+    num_edges = parents.shape[0] - 1
+    mean = torch.cat([edge_mean.expand(num_edges, 4), rotation_mean[None], position_mean[None]])
+    std = torch.cat([edge_std.expand(num_edges, 4), rotation_std[None], position_std[None]])
+    return mean, std
+
+
+def check_primitive(spec: DomainSpec, source: str, parents: torch.Tensor) -> None:
+    """ Refuses a skeleton that does not pool onto the checkpoint's primitive graph. """
+    primitive = skeleton_graph(spec.skeletons[0].parents.tolist()).primitive
+    own = skeleton_graph(parents.tolist()).primitive
+    if own != primitive:
+        raise ValueError(
+            f"{source}'s skeleton pools onto the primitive graph {own}, not the checkpoint's {primitive}: "
+            f"DMP cannot retarget it"
+        )
+
+
+def untrained_bank(spec: DomainSpec, source: str, collection: MotionCollection, offsets: torch.Tensor) -> Bank:
+    """ A bank of `source` the checkpoint was not trained on, with statistics pooled from its trained ones. """
+    parents = collection.topology.parents
+    check_primitive(spec, source, parents)
+    distinct = distinct_offsets(collection)
+    index = next(k for k, other in enumerate(distinct) if torch.equal(other, offsets))
+    mean, std = pooled_statistics(spec, parents)
+    return Bank(source=source, parents=parents, offsets=offsets, mean=mean, std=std, bank_id=-1, bank_index=index)
+
+
+def distinct_offsets(collection: MotionCollection) -> List[torch.Tensor]:
+    """ The clips' distinct offsets [J, 3], in clip order: an untrained source's banks. """
+    distinct: List[torch.Tensor] = []
+    for clip in collection.motions:
+        if not any(torch.equal(clip.offsets, other) for other in distinct):
+            distinct.append(clip.offsets)
+    return distinct
+
+
+def clip_names(name: str, adapter, collection: MotionCollection) -> Optional[List[str]]:
+    """
+    Every clip's raw file, relative to the adapter's raw directory, in clip order; None when the files cannot be
+    matched to the clips (an adapter that skips some files).
+    """
+    raw_dir = Path(adapter.raw_dir)
+    if hasattr(adapter, "_files"):
+        files = adapter._files()
+    elif name in RAW_PATTERNS:
+        files = sorted(path for path in raw_dir.rglob(RAW_PATTERNS[name]) if path.name != "shape.npz")
+    else:
+        return None
+    if len(files) != len(collection.motions):
+        return None
+    return [str(Path(path).relative_to(raw_dir)) for path in files]
+
+
+def find_clip(source: str, names: Optional[List[str]], raw_dir: Path, clip_name: str) -> int:
+    """
+    The index of the clip whose file is `clip_name`: a path (absolute or under the raw directory), its name or stem,
+    or else the end of exactly one stem after an underscore.
+    """
+    if names is None:
+        raise ValueError(f"{source}'s clips cannot be matched to file names; select one with --clip-index")
+    query = Path(clip_name)
+    for index, name in enumerate(names):
+        path = Path(name)
+        if query in (path, raw_dir / path) or query.resolve() == (raw_dir / path).resolve():
+            return index
+    matches = [index for index, name in enumerate(names) if clip_name in (Path(name).name, Path(name).stem)]
+    if not matches:  # A stem's end, e.g. walk_normal_001 for dataset-1_walk_normal_001.
+        matches = [index for index, name in enumerate(names) if Path(name).stem.endswith(f"_{clip_name}")]
+    if len(matches) != 1:
+        found = ", ".join(names[index] for index in matches[:5])
+        raise ValueError(f"{len(matches)} of {source}'s clips are named {clip_name!r} ({found}); give its path")
+    return matches[0]
+
+
+def list_clips(source: str) -> None:
+    adapter = build_adapter(source)
+    collection = adapter.load()
+    names = clip_names(source, adapter, collection)
+    print(f"{source}: {len(collection.motions)} clips, {len(distinct_offsets(collection))} skeletons")
+    for index, clip in enumerate(collection.motions):
+        name = "" if names is None else f"  {names[index]}"
+        print(f"{index:6d}  {clip.joint_rotations.shape[0]:6d} frames @ {clip.fps:g} fps{name}")
+
+
 def window_motion(dataset: DMPDataset, source: int, index: int) -> Tuple[torch.Tensor, int]:
     """ The source's `index`-th window of the split, normalized [W, J + 1, 4], and its bank id. """
     indices, offset = [], 0
@@ -141,10 +314,9 @@ def window_motion(dataset: DMPDataset, source: int, index: int) -> Tuple[torch.T
 
 
 def clip_motion(
-    method: DMPMethod, source_name: str, index: int, config: DMPDataConfig
-) -> Tuple[torch.Tensor, int, float]:
-    """ A whole adapter clip of `source_name` as normalized rows [T, J + 1, 4], its bank id and frame rate. """
-    collection = build_adapter(source_name).load()
+    method: DMPMethod, source_name: str, collection: MotionCollection, index: int, config: DMPDataConfig
+) -> Tuple[torch.Tensor, Bank, float]:
+    """ A whole adapter clip of `source_name` as normalized rows [T, J + 1, 4], its bank and frame rate. """
     if not 0 <= index < len(collection.motions):
         raise IndexError(f"Clip index {index} is outside {source_name}'s {len(collection.motions)} clips")
     clip = collection.motions[index]
@@ -159,55 +331,68 @@ def clip_motion(
     if rows.shape[0] < 16:
         raise ValueError(f"Clip {index} has too few frames ({rows.shape[0]}) to retarget")
 
-    # Its bank is the bank of its topology with exactly its offsets.
-    spec, bank_start = method.domain_spec, 0
+    # Its bank is the trained bank of its topology with exactly its offsets, if there is one.
+    spec, bank_start, bank = method.domain_spec, 0, None
     for skeleton in spec.skeletons:
-        if torch.equal(skeleton.parents, collection.topology.parents):
+        if torch.equal(skeleton.parents.cpu(), collection.topology.parents.cpu()):
             offsets = skeleton.offsets.cpu()
             banks = [k for k in range(skeleton.num_banks) if torch.equal(offsets[k], clip.offsets)]
             if banks:
-                bank = banks[0]
-                rows = rows.to(skeleton.mean)
-                return (rows - skeleton.mean[bank]) / skeleton.std[bank], bank_start + bank, fps
+                bank = trained_bank(spec, bank_start + banks[0])
         bank_start += skeleton.num_banks
-    raise ValueError(f"Clip {index}'s skeleton is none of the checkpoint's banks (too short for training windows?)")
+    if bank is None:
+        bank = untrained_bank(spec, source_name, collection, clip.offsets)
+        print(f"Notice: {source_name} clip {index} is on a skeleton outside the checkpoint's training data; its "
+              f"statistics are pooled from the checkpoint's trained banks")
+    return (rows - bank.mean) / bank.std, bank, fps
+
+
+def target_bank(method: DMPMethod, sources: List[str], name: str, index: int, collection_of) -> Bank:
+    """ Bank `index` of the target data source `name`, among its own banks. """
+    spec = method.domain_spec
+    if name in sources:
+        banks = source_banks(spec, sources.index(name))
+        if not 0 <= index < banks.shape[0]:
+            raise IndexError(f"--target-bank {index} is outside {name}'s {banks.shape[0]} banks")
+        return trained_bank(spec, int(banks[index]))
+
+    collection = collection_of(name)
+    distinct = distinct_offsets(collection)
+    if not 0 <= index < len(distinct):
+        raise IndexError(f"--target-bank {index} is outside {name}'s {len(distinct)} banks")
+    print(f"Notice: the target {name} is outside the checkpoint's training data; its statistics are pooled from "
+          f"the checkpoint's trained banks")
+    return untrained_bank(spec, name, collection, distinct[index])
 
 
 @torch.no_grad()
-def retarget(method: DMPMethod, motion: torch.Tensor, bank_id: int, target_bank_id: int) -> torch.Tensor:
-    """ Normalized [1, T, J_source + 1, 4] on bank `bank_id` -> normalized [1, T, J_target + 1, 4] on `target_bank_id`. """
-    model, spec, device = method.model, method.domain_spec, method.device
-    (skeleton,), (bank,) = spec.locate(torch.tensor([bank_id], device=device))
-    (target,), (target_bank,) = spec.locate(torch.tensor([target_bank_id], device=device))
-    source_spec, target_spec = spec.skeletons[int(skeleton)], spec.skeletons[int(target)]
-    stages = skeleton_graph(source_spec.parents.tolist(), device).stages
-    target_stages = skeleton_graph(target_spec.parents.tolist(), device).stages
+def retarget(method: DMPMethod, motion: torch.Tensor, source: Bank, target: Bank) -> torch.Tensor:
+    """ Normalized [1, T, J_source + 1, 4] on `source` -> normalized [1, T, J_target + 1, 4] on `target`. """
+    model, device = method.model, method.device
+    stages = skeleton_graph(source.parents.tolist(), device).stages
+    target_stages = skeleton_graph(target.parents.tolist(), device).stages
 
-    latent = model.encode(motion, stages, model.encode_offsets(source_spec.offsets[bank:bank + 1], stages))
-    target_features = model.encode_offsets(target_spec.offsets[target_bank:target_bank + 1], target_stages)
+    latent = model.encode(motion, stages, model.encode_offsets(source.offsets[None].to(device), stages))
+    target_features = model.encode_offsets(target.offsets[None].to(device), target_stages)
     return model.decode(latent, target_stages, target_features)
 
 
 @torch.no_grad()
-def export(method: DMPMethod, motion: torch.Tensor, bank_id: int) -> Dict[str, np.ndarray]:
-    """ Arrays of one normalized motion [1, T, J + 1, 4] on bank `bank_id` (numbered across the domain). """
-    spec = method.domain_spec
-    (skeleton,), bank_ids = spec.locate(torch.tensor([bank_id], device=method.device))
-    skeleton_spec = spec.skeletons[int(skeleton)]
-
-    rows = (motion * skeleton_spec.std[bank_ids][:, None] + skeleton_spec.mean[bank_ids][:, None])[0]
+def export(motion: torch.Tensor, bank: Bank) -> Dict[str, np.ndarray]:
+    """ Arrays of one normalized motion [1, T, J + 1, 4] on `bank`. """
+    rows = (motion * bank.std.to(motion) + bank.mean.to(motion))[0]
     num_frames = rows.shape[0]
     # Joint order: the root's rotation is the global rotation, and joint e + 1's is on edge e.
     rotations = quat_normalize(torch.cat([rows[:, -2:-1], rows[:, :-2]], dim=1))
     arrays = {
-        "positions": method.world_positions(int(skeleton), motion, bank_ids)[0],
-        "position_parents": skeleton_spec.parents,
+        "positions": world_positions(rows[None], bank.offsets[None].to(rows), bank.parents)[0],
+        "position_parents": bank.parents,
         "rotations": rotations,
-        "rotation_parents": skeleton_spec.parents,
+        "rotation_parents": bank.parents,
         "root_position": rows[:, -1, :3],
         "root_rotation": rows[:, -2],
         "channels": rows.reshape(num_frames, -1),
-        "offsets": skeleton_spec.offsets[bank_ids[0]],
+        "offsets": bank.offsets,
     }
     return {key: value.cpu().numpy() for key, value in arrays.items()}
 
@@ -233,6 +418,9 @@ def save(path: Path, arrays: Dict[str, Any]) -> None:
 
 def main(argv=None) -> None:
     args = parse_args(argv)
+    if args.list_clips is not None:
+        list_clips(args.list_clips)
+        return
     with open(args.config, "r") as f:
         cfg = yaml.safe_load(f)
     if (cfg.get("method") or {}).get("name", "dmp") != "dmp":
@@ -266,34 +454,48 @@ def main(argv=None) -> None:
     # The fixed windows of the split (a balanced training split draws random ones).
     dataset = holdout_dataset if args.split == "holdout" else DMPDataset(train_dataset.skeletons, sources)
 
+    adapters: Dict[str, Any] = {}
+    collections: Dict[str, MotionCollection] = {}
+
+    def collection_of(name: str) -> MotionCollection:
+        if name not in collections:
+            adapters[name] = build_adapter(name)
+            collections[name] = adapters[name].load()
+        return collections[name]
+
     # Every pair is computed before anything is written, so a bad index writes nothing.
     outputs = []
     for source, target in pairs:
-        target_banks = source_banks(spec, sources.index(target))
-        if not 0 <= args.target_bank < target_banks.shape[0]:
-            raise IndexError(f"--target-bank {args.target_bank} is outside {target}'s {target_banks.shape[0]} banks")
-        target_bank_id = int(target_banks[args.target_bank])
+        target_bank_ = target_bank(method, sources, target, args.target_bank, collection_of)
 
-        if args.clip:
-            motion, bank_id, fps = clip_motion(method, source, args.index, config)
+        whole_clip = args.clip or args.clip_index is not None or args.clip_name is not None or source not in sources
+        if whole_clip:
+            if source not in sources:
+                print(f"Notice: the source {source} is outside the checkpoint's training data")
+            collection = collection_of(source)
+            index = args.index if args.clip_index is None else args.clip_index
+            if args.clip_name is not None:
+                names = clip_names(source, adapters[source], collection)
+                index = find_clip(source, names, Path(adapters[source].raw_dir), args.clip_name)
+            motion, source_bank, fps = clip_motion(method, source, collection, index, config)
         else:
             motion, bank_id = window_motion(dataset, sources.index(source), args.index)
-            fps = config.target_fps
+            source_bank, fps = trained_bank(spec, bank_id), config.target_fps
         motion = motion[None].to(device)
-        fake = retarget(method, motion, bank_id, target_bank_id)
+        fake = retarget(method, motion, source_bank, target_bank_)
 
-        # A bank shared by two sources (identical offsets) belongs to the one whose clip came first.
-        bank_index = source_banks(spec, int(spec.bank_sources[bank_id])).tolist().index(bank_id)
         common = {
             "fps": math.nan if fps is None else fps, "checkpoint_physical_units": PHYSICAL_UNITS,
-            "source_data_source": source, "source_bank_id": bank_id, "source_bank_index": bank_index,
-            "target_data_source": target, "target_bank_id": target_bank_id, "target_bank_index": args.target_bank,
+            "source_data_source": source, "source_bank_id": source_bank.bank_id,
+            "source_bank_index": source_bank.bank_index,
+            "target_data_source": target, "target_bank_id": target_bank_.bank_id,
+            "target_bank_index": args.target_bank,
         }
         original_path, retargeted_path, *gif_path = paths[(source, target)]
-        original = {**export(method, motion, bank_id), **common,
-                    "role": "original", "data_source": source, "bank_id": bank_id}
-        retargeted = {**export(method, fake, target_bank_id), **common,
-                      "role": "retargeted", "data_source": target, "bank_id": target_bank_id}
+        original = {**export(motion, source_bank), **common,
+                    "role": "original", "data_source": source, "bank_id": source_bank.bank_id}
+        retargeted = {**export(fake, target_bank_), **common,
+                      "role": "retargeted", "data_source": target, "bank_id": target_bank_.bank_id}
         outputs.append((original_path, original, retargeted_path, retargeted, gif_path, 30.0 if fps is None else fps))
 
     for original_path, original, retargeted_path, retargeted, gif_path, fps in outputs:

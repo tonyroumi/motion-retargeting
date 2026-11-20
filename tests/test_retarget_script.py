@@ -59,9 +59,7 @@ class Source:
         return self.collection
 
 
-@pytest.fixture
-def setup(tmp_path, monkeypatch):
-    """ (the script's module, its config path, a checkpoint path), every adapter a synthetic `Source`. """
+def make_setup(tmp_path, monkeypatch, sources=None):
     spec = importlib.util.spec_from_file_location("retarget_script", ROOT / "scripts" / "retarget.py")
     script = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(script)
@@ -71,6 +69,8 @@ def setup(tmp_path, monkeypatch):
     cfg = yaml.safe_load(DMP_CONFIG.read_text())
     cfg["device"] = "cpu"
     cfg["dataset"]["params"].update(sequence_length=16, stride=8, holdout_percent=20)
+    if sources is not None:
+        cfg["dataset"]["sources"] = sources
     config = tmp_path / "config.yaml"
     config.write_text(yaml.safe_dump(cfg))
 
@@ -81,6 +81,12 @@ def setup(tmp_path, monkeypatch):
     checkpoint = tmp_path / "final.pt"
     torch.save({"epoch": 0, "global_step": 0, "method": method.state_dict()}, checkpoint)
     return script, config, checkpoint
+
+
+@pytest.fixture
+def setup(tmp_path, monkeypatch):
+    """ (the script's module, its config path, a checkpoint path), every adapter a synthetic `Source`. """
+    return make_setup(tmp_path, monkeypatch)
 
 
 def run(setup, output_dir, *args):
@@ -172,6 +178,74 @@ def test_every_pair_saves_a_side_by_side_gif_and_never_overwrites_it(setup, tmp_
     assert not (tmp_path / "again" / "amass_to_cmu" / "00_original_amass.npz").exists()
 
 
+def test_a_source_and_target_outside_the_checkpoint_use_only_its_trained_statistics(tmp_path, monkeypatch):
+    """ A checkpoint of amass and cmu retargets a bandai clip onto cmu, and a cmu clip onto bandai. """
+    setup = make_setup(tmp_path, monkeypatch, sources=["amass", "cmu"])
+    script = setup[0]
+    # Every statistic fitted from here on: only the config's training data, never bandai's.
+    fitted = []
+    fit = script.build_dmp_splits.__globals__["fit_statistics"]
+    monkeypatch.setitem(
+        script.build_dmp_splits.__globals__, "fit_statistics",
+        lambda motion, *rest: fitted.append(motion.shape[2]) or fit(motion, *rest),
+    )
+    banks = []
+    export = script.export
+    monkeypatch.setattr(script, "export", lambda motion, bank: banks.append(bank) or export(motion, bank))
+
+    run(setup, tmp_path / "out", "--source", "bandai", "--clip-index", "2", "--target", "cmu")
+    run(setup, tmp_path / "out", "--source", "cmu", "--clip-index", "0", "--target", "bandai", "--target-bank", "1")
+
+    assert fitted and len(PARENTS["bandai"]) + 1 not in fitted
+    for source, target in (("bandai", "cmu"), ("cmu", "bandai")):
+        folder = tmp_path / "out" / f"{source}_to_{target}"
+        assert (folder / "02_side_by_side.gif").stat().st_size > 0
+        check(folder / f"00_original_{source}.npz", "original", source, source, target)
+        check(folder / f"01_retargeted_{target}.npz", "retargeted", target, source, target)
+    assert int(np.load(tmp_path / "out" / "bandai_to_cmu" / "00_original_bandai.npz")["bank_id"]) == -1
+
+    # Bandai's statistics: the checkpoint's, pooled by row type over every trained bank.
+    train, _ = build_dmp_splits(yaml.safe_load(setup[1].read_text())["dataset"])
+    spec = DomainSpec.from_dataset(train)
+    means = [s.mean for s in spec.skeletons]
+    stds = [s.std for s in spec.skeletons]
+
+    def pooled(take):
+        mean = torch.cat([take(m) for m in means])
+        second = torch.cat([take(s) ** 2 + take(m) ** 2 for m, s in zip(means, stds)])
+        std = (second.mean(0) - mean.mean(0) ** 2).clamp_min(0).sqrt()
+        return mean.mean(0), std
+
+    edge, rotation, position = (pooled(lambda x: x[:, :-2].reshape(-1, 4)), pooled(lambda x: x[:, -2]),
+                                pooled(lambda x: x[:, -1]))
+    bandai = [bank for bank in banks if bank.source == "bandai"]
+    assert len(bandai) == 2 and all(bank.bank_id == -1 for bank in bandai)
+    for bank in bandai:
+        assert torch.allclose(bank.mean[:-2], edge[0].expand_as(bank.mean[:-2]))
+        assert torch.allclose(bank.mean[-2], rotation[0]) and torch.allclose(bank.mean[-1], position[0])
+        expected_std = torch.cat([edge[1].expand(bank.std.shape[0] - 2, 4), rotation[1][None], position[1][None]])
+        expected_std = torch.where(expected_std < script.MIN_STD, torch.ones_like(expected_std), expected_std)
+        assert torch.allclose(bank.std, expected_std, atol=1e-5)
+    # The target bank is the second distinct bandai skeleton (scale 1.5); cmu's clip 0 is a trained bank.
+    assert torch.equal(bandai[1].offsets, Source("bandai").collection.motions[2].offsets)
+    cmu = [bank for bank in banks if bank.source == "cmu"]
+    assert all(bank.bank_id >= 0 for bank in cmu)
+
+
+def test_clips_are_listed_and_selected_by_name(setup, tmp_path, monkeypatch, capsys):
+    script = setup[0]
+    monkeypatch.setattr(script, "clip_names", lambda name, adapter, collection: ["a/walk.bvh", "b/run.bvh", "c/jump.bvh"])
+    monkeypatch.setattr(Source, "raw_dir", tmp_path / "raw", raising=False)
+
+    script.main(["--list-clips", "bandai"])
+    assert "b/run.bvh" in capsys.readouterr().out
+
+    run(setup, tmp_path / "out", "--source", "bandai", "--target", "cmu", "--clip-name", "jump", "--no-visualize")
+    assert check(tmp_path / "out" / "bandai_to_cmu" / "00_original_bandai.npz", "original", "bandai", "bandai", "cmu") == 60
+    with pytest.raises(ValueError, match="named 'swim'"):
+        run(setup, tmp_path / "again", "--source", "bandai", "--target", "cmu", "--clip-name", "swim")
+
+
 def test_refuses_a_checkpoint_of_other_statistics_and_bad_indices(setup, tmp_path):
     script, config, checkpoint = setup
     cfg = yaml.safe_load(config.read_text())
@@ -184,5 +258,5 @@ def test_refuses_a_checkpoint_of_other_statistics_and_bad_indices(setup, tmp_pat
     with pytest.raises(IndexError):
         run(setup, tmp_path / "out", "--source", "amass", "--target", "cmu", "--target-bank", "2")
     with pytest.raises(ValueError):
-        run(setup, tmp_path / "out", "--source", "amass", "--target", "dog")
+        run(setup, tmp_path / "out", "--source", "amass", "--target", "horse")
     assert not (tmp_path / "out").exists()
