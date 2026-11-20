@@ -66,7 +66,8 @@ generator's terms are `generator/reconstruction`, `generator/position`, `generat
 `generator/latent_consistency`, `generator/end_effector` and `generator/adversarial`, each optimizer's sum is
 `total/generator` or `total/discriminator`, and the discriminator's term is `discriminator/loss`, the batch's real motion
 against its retargets mixed with past ones from a replay buffer of every skeleton's fakes (`replay_buffer_size`, 50;
-0 turns it off). The generator's adversarial term reads only the current retargets. An update whose loss is not finite is skipped with a warning. Validation logs `val/*`
+0 turns it off). The generator's adversarial term reads only the current retargets. The position terms, the
+end-effector velocities and the discriminator all read plain world joint positions, in metres. An update whose loss is not finite is skipped with a warning. Validation logs `val/*`
 diagnostics, none of which is paired retarget accuracy: there is no paired ground truth.
 
 Checkpoints record each skeleton topology with its banks' offsets and normalization statistics. Loading refuses a

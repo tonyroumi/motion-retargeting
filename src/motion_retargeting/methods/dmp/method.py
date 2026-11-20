@@ -18,7 +18,7 @@ from motion_retargeting.resources.replay_buffer import ReplayBuffer
 
 from .config import DMPConfig, DMPModelConfig, DomainSpec
 from .graph import skeleton_graph
-from .kinematics import end_effectors, root_relative, skeleton_height, world_positions
+from .kinematics import end_effectors, skeleton_height, world_positions
 from .model import DMPModel
 
 
@@ -28,10 +28,10 @@ class SourceState:
     skeleton: int              # its topology, an index into `DomainSpec.skeletons`
     bank_ids: torch.Tensor     # [B], each sample's bank among that topology's banks
     motion: torch.Tensor
-    positions: torch.Tensor  # See `DMPMethod.positions`
+    positions: torch.Tensor  # [B, T, J, 3], world joint positions (see `DMPMethod.positions`)
     latent: torch.Tensor
     reconstruction: torch.Tensor
-    reconstruction_positions: torch.Tensor
+    reconstruction_positions: torch.Tensor  # [B, T, J, 3], world joint positions
 
 
 @dataclass
@@ -41,7 +41,7 @@ class RouteState:
     samples: torch.Tensor      # [b], the samples of the batch retargeted onto it
     target_ids: torch.Tensor   # [b], the bank each of them is retargeted onto, among that topology's banks
     fake: torch.Tensor         # [b, T, J + 1, 4], normalized with the target bank's statistics
-    fake_positions: torch.Tensor
+    fake_positions: torch.Tensor  # [b, T, J, 3], world joint positions
     fake_latent: torch.Tensor  # fake re-encoded on its target bank
 
 
@@ -165,7 +165,7 @@ class DMPMethod(RetargetingMethod):
         """
         Unpaired diagnostics, "val/<metric>". For the batch's own motion:
           - reconstruction_mse:        the normalized rows
-          - reconstruction_position_m: mean Euclidean joint position error, in metres
+          - reconstruction_position_m: mean Euclidean world joint position error, in metres
         and for its retargets:
           - latent_l1: between the source's latent and the retargeted motion's
           - realism:   mean patch score of the retargeted motion
@@ -257,18 +257,16 @@ class DMPMethod(RetargetingMethod):
 
     def positions(self, skeleton: int, motion: torch.Tensor, bank_ids: torch.Tensor) -> torch.Tensor:
         """
-        The positions the losses and the discriminator read, [B, T, J, 3] in metres: the root's world
-        position, then every other joint relative to the root.
+        The positions the losses and the discriminator read: plain world joint positions, [B, T, J, 3] in metres.
         """
-        return root_relative(self.world_positions(skeleton, motion, bank_ids))
+        return self.world_positions(skeleton, motion, bank_ids)
 
     def end_effector_velocity(self, skeleton: int, positions: torch.Tensor, bank_ids: torch.Tensor) -> torch.Tensor:
         """
         Positions [B, T, J, 3] (see `positions`) -> every end effector's world displacement between frames,
         over the skeleton height of each sample's bank: [B, T - 1, E, 3].
         """
-        # World: the root's position plus the root-relative one.
-        ends = positions[:, :, :1] + positions[:, :, self.end_effectors[skeleton]]
+        ends = positions[:, :, self.end_effectors[skeleton]]
         return (ends[:, 1:] - ends[:, :-1]) / self.heights[skeleton][bank_ids][:, None, None, None]
 
     def route_latents(self, state: ForwardState) -> Tuple[torch.Tensor, torch.Tensor]:
@@ -298,7 +296,7 @@ class DMPMethod(RetargetingMethod):
 
         losses["generator/reconstruction"] = cfg.reconstruction_lambda * F.mse_loss(source.reconstruction, source.motion)
         losses["generator/position"] = cfg.position_lambda * F.mse_loss(source.reconstruction_positions, source.positions)
-        # Entry 0 of the positions is the root's world position.
+        # Joint 0 of the positions is the root.
         heights = self.heights[source.skeleton][source.bank_ids][:, None, None]
         losses["generator/root_position"] = cfg.root_position_lambda * F.mse_loss(
             source.reconstruction_positions[:, :, 0] / heights, source.positions[:, :, 0] / heights

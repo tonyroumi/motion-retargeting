@@ -32,7 +32,7 @@ from motion_retargeting.methods.dmp.data import (
     split_holdout,
     to_rows,
 )
-from motion_retargeting.methods.dmp.kinematics import root_relative, world_positions
+from motion_retargeting.methods.dmp.kinematics import world_positions
 from motion_retargeting.methods.dmp.method import DMPMethod
 from motion_retargeting.methods.dmp.model import DMPModel
 from motion_retargeting.training.trainer import Trainer, TrainerConfig
@@ -356,10 +356,6 @@ class TestData:
             expected, _ = joint_fk(motion.joint_rotations, motion.root_position)
             assert torch.allclose(positions[index], expected, atol=1e-6)
 
-        relative = root_relative(positions)
-        assert torch.equal(relative[:, :, 0], positions[:, :, 0])
-        assert torch.allclose(relative[:, :, 1:], positions[:, :, 1:] - positions[:, :, :1])
-
 
 class TestConfig:
     def test_yaml_matches_the_defaults(self):
@@ -432,9 +428,7 @@ class TestModel:
             # Bone lengths of the fake are the offsets of the bank drawn for each sample.
             spec = method.domain_spec.skeletons[route.skeleton]
             positions = route.fake_positions
-            parents = spec.parents[1:]
-            ends = torch.where(parents[:, None] == 0, torch.zeros(3), positions[:, :, parents])
-            lengths = torch.linalg.vector_norm(positions[:, :, 1:] - ends, dim=-1)
+            lengths = torch.linalg.vector_norm(positions[:, :, 1:] - positions[:, :, spec.parents[1:]], dim=-1)
             expected = torch.linalg.vector_norm(spec.offsets[route.target_ids][:, 1:], dim=-1)
 
             assert torch.allclose(lengths, expected[:, None].expand_as(lengths), atol=1e-5)
@@ -565,6 +559,17 @@ class TestTraining:
         fake = torch.cat([route.fake_latent for route in state.routes])
         own = torch.cat([source.latent[route.samples] for route in state.routes])
         assert torch.isclose(losses["generator/latent_consistency"], 5.0 * F.l1_loss(fake, own))
+
+    def test_positions_are_the_plain_world_positions(self):
+        torch.manual_seed(0)
+        method = make_method()
+        state = method.forward_state(make_batch(method.domain_spec, batch_size=16))
+
+        source = state.source
+        assert torch.equal(source.positions, method.world_positions(0, source.motion, source.bank_ids))
+        assert torch.equal(source.reconstruction_positions, method.world_positions(0, source.reconstruction, source.bank_ids))
+        for route in state.routes:
+            assert torch.equal(route.fake_positions, method.world_positions(route.skeleton, route.fake, route.target_ids))
 
     def test_end_effector_term(self):
         torch.manual_seed(0)

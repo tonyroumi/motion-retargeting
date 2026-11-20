@@ -28,12 +28,6 @@ def world_positions(motion: torch.Tensor, offsets: torch.Tensor, parents: torch.
     return positions
 
 
-def root_relative(positions: torch.Tensor) -> torch.Tensor:
-    """ [B, T, J, 3] -> [B, T, J, 3]: the root's world position, then every other joint relative to the root. """
-    root = positions[:, :, :1]
-    return torch.cat([root, positions[:, :, 1:] - root], dim=2)
-
-
 def end_effectors(parents: Sequence[int]) -> List[int]:
     """
     The leaf joints, in the order of the chains they end. Skeletons that pool onto the same primitive graph
