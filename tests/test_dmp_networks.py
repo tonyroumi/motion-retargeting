@@ -1,21 +1,17 @@
 """
 DMP's networks: one instance of each on skeletons of different sizes, what a row aggregates, the order of
-the blocks, where the offsets enter, the discriminator's condition, and independence from SAN.
+the blocks, where the offsets enter, and the discriminator.
 """
 
 from __future__ import annotations
 
-import ast
 import inspect
-import subprocess
-import sys
-from pathlib import Path
 
 import pytest
 import torch
 from torch import nn
 
-from motion_retargeting.methods.dmp import config, data, graph, kinematics, method, model, networks
+from motion_retargeting.methods.dmp import model
 from motion_retargeting.methods.dmp.config import DMPModelConfig
 from motion_retargeting.methods.dmp.graph import (
     edge_list,
@@ -36,16 +32,13 @@ from motion_retargeting.methods.dmp.networks import (
 AMASS_PARENTS = [-1, 0, 0, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 9, 9, 12, 13, 14, 16, 17, 18, 19]
 CMU_PARENTS = [-1, 0, 1, 2, 3, 0, 5, 6, 7, 0, 9, 10, 11, 12, 13, 14, 11, 16, 17, 18, 11, 20, 21, 22]
 
-DMP_PACKAGE = Path(model.__file__).parent
-DMP_MODULES = (config, data, graph, kinematics, method, model, networks)
-
 BATCH_SIZE = 2
 WINDOW = 64
 
 
 def make_model(seed: int = 0) -> DMPModel:
     torch.manual_seed(seed)
-    return DMPModel(DMPModelConfig(), num_domains=2, max_joints=len(CMU_PARENTS))
+    return DMPModel(DMPModelConfig(), max_joints=len(CMU_PARENTS))
 
 
 def make_offsets(parents, seed: int = 0) -> torch.Tensor:
@@ -108,8 +101,8 @@ class TestSharedModules:
             offset_features = dmp.encode_offsets(make_offsets(parents), stages)
             latent = dmp.encode(make_motion(parents), stages, offset_features)
 
-            # 6 chains and the two global rows, 16 channels each, whatever the edge count.
-            assert latent.shape == (BATCH_SIZE, 16, 8, WINDOW // 4)
+            # 6 chains and the two global rows, 64 channels each, whatever the edge count.
+            assert latent.shape == (BATCH_SIZE, 64, 8, WINDOW // 4)
             assert dmp.decode(latent, stages, offset_features).shape == (BATCH_SIZE, WINDOW, len(parents) + 1, 4)
             latents[len(parents)] = latent
 
@@ -315,7 +308,7 @@ class TestOffsetInjection:
         raw, pooled, primitive = dmp.encode_offsets(offsets, skeleton_graph(CMU_PARENTS).stages)
 
         assert [stage.shape for stage in (raw, pooled, primitive)] == [
-            (BATCH_SIZE, 3, 25, 1), (BATCH_SIZE, 6, 14, 1), (BATCH_SIZE, 12, 8, 1),
+            (BATCH_SIZE, 3, 25, 1), (BATCH_SIZE, 16, 14, 1), (BATCH_SIZE, 32, 8, 1),
         ]
         # Stage 0 is each edge's own offset: edge e ends at joint e + 1. The global rows have none.
         assert torch.equal(raw[:, :, :-2, 0], offsets[:, 1:].transpose(1, 2))
@@ -340,9 +333,9 @@ class TestOffsetInjection:
         # (features, their channels, frames): each block's own features, then the offsets of its stage.
         expected = {
             "encoder1": (source_features[0], 4, WINDOW),
-            "encoder2": (source_features[1], 8, WINDOW // 2),
-            "decoder1": (target_features[1], 16, WINDOW // 2),
-            "decoder2": (target_features[0], 8, WINDOW),
+            "encoder2": (source_features[1], 32, WINDOW // 2),
+            "decoder1": (target_features[1], 64, WINDOW // 2),
+            "decoder2": (target_features[0], 32, WINDOW),
         }
         for name, (features, channels, frames) in expected.items():
             injected, = aggregated[name]
@@ -392,83 +385,25 @@ class TestDiscriminator:
         assert not any(isinstance(module, (NeighborAggregation, GroupPool)) for module in discriminator.modules())
 
         for parents in (AMASS_PARENTS, CMU_PARENTS):
-            scores = discriminator(torch.randn(BATCH_SIZE, WINDOW, len(parents), 3), torch.zeros(BATCH_SIZE, dtype=torch.long))
+            scores = discriminator(torch.randn(BATCH_SIZE, WINDOW, len(parents), 3))
             assert scores.shape == (BATCH_SIZE, WINDOW - 14)
             assert ((scores >= 0) & (scores <= 1)).all()
 
-    def test_the_domain_condition_changes_the_scores_of_the_same_positions(self):
+    def test_the_discriminator_has_no_condition(self):
         discriminator = make_model().discriminator
-        assert discriminator.domain.num_embeddings == 2
-        assert "domain" in inspect.signature(discriminator.forward).parameters
+        assert list(inspect.signature(discriminator.forward).parameters) == ["positions"]
+        assert not any(isinstance(module, nn.Embedding) for module in discriminator.modules())
 
+        # Every sample is scored on its positions alone.
         positions = torch.randn(BATCH_SIZE, WINDOW, len(AMASS_PARENTS), 3)
-        as_first = discriminator(positions, torch.tensor([0, 0]))
-        as_second = discriminator(positions, torch.tensor([1, 1]))
-        mixed = discriminator(positions, torch.tensor([0, 1]))
-
-        assert not torch.equal(as_first, as_second)
-        # Each sample is judged as its own domain.
-        assert torch.equal(mixed[0], as_first[0]) and torch.equal(mixed[1], as_second[1])
-
-    def test_the_condition_receives_gradient(self):
-        discriminator = make_model().discriminator
-        discriminator(torch.randn(BATCH_SIZE, WINDOW, len(AMASS_PARENTS), 3), torch.tensor([0, 1])).sum().backward()
-
-        assert (discriminator.domain.weight.grad.abs().sum(dim=1) > 0).all()
+        scores = discriminator(positions)
+        assert torch.allclose(discriminator(positions[1:]), scores[1:], atol=1e-6)
 
 
-class TestIndependenceFromSAN:
-    # SAN's method package, and the shared modules: its skeletal layers and the networks built on them.
-    FORBIDDEN = (
-        "motion_retargeting.methods.san",
-        "motion_retargeting.modules",
-    )
-
-    def test_no_dmp_file_imports_san(self):
-        files = sorted(DMP_PACKAGE.glob("*.py"))
-        assert {file.stem for file in files} == {module.__name__.rpartition(".")[2] for module in DMP_MODULES}
-
-        for file in files:
-            for node in ast.walk(ast.parse(file.read_text())):
-                if isinstance(node, ast.ImportFrom) and node.level == 0:
-                    imported = [node.module]
-                elif isinstance(node, ast.Import):
-                    imported = [alias.name for alias in node.names]
-                else:
-                    continue
-                for name in imported:
-                    assert not name.startswith(self.FORBIDDEN), f"{file.name} imports {name}"
-                    assert "san" not in name.split("."), f"{file.name} imports {name}"
-
-    def test_importing_dmp_does_not_load_san(self):
-        script = (
-            "import sys\n"
-            + "".join(f"import {module.__name__}\n" for module in DMP_MODULES)
-            + f"loaded = [name for name in sys.modules if name.startswith({self.FORBIDDEN!r})]\n"
-            + "assert not loaded, loaded\n"
-        )
-        subprocess.run([sys.executable, "-c", script], check=True)
-
-    def test_no_dmp_class_subclasses_san(self):
-        classes = [
-            cls
-            for module in DMP_MODULES
-            for _, cls in inspect.getmembers(module, inspect.isclass)
-            if cls.__module__ == module.__name__
-        ]
-        assert {"DMPMethod", "DMPModel", "Encoder", "Decoder", "NeighborAggregation", "PatchDiscriminator"} <= {
-            cls.__name__ for cls in classes
-        }
-
-        for cls in classes:
-            for base in cls.__mro__:
-                assert not base.__module__.startswith(self.FORBIDDEN), f"{cls.__name__} subclasses {base.__name__}"
-
-    def test_no_network_is_a_skeletal_layer_or_holds_a_mask(self):
+class TestNoSkeletonInTheWeights:
+    def test_no_network_holds_a_mask(self):
         dmp = make_model()
 
-        for module in dmp.modules():
-            assert not type(module).__module__.startswith(self.FORBIDDEN)
         assert not any("mask" in name for name, _ in list(dmp.named_parameters()) + list(dmp.named_buffers()))
         # No weight is sized by a skeleton: every one is the same for any number of rows.
         assert all(module.kernel_size[0] == 1 for module in dmp.modules() if isinstance(module, nn.Conv2d))

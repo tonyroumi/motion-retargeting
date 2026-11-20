@@ -1,10 +1,11 @@
 """
-DMP's data view and method on synthetic domains: its rows and kinematics, the shared model, the objective,
-checkpoints and registration.
+DMP's data view and method on synthetic skeletons: its rows and kinematics, the one motion domain of every data
+source, the shared model, the objective, checkpoints and registration.
 """
 
 from __future__ import annotations
 
+import re
 import runpy
 import sys
 from pathlib import Path
@@ -18,9 +19,12 @@ from torch import nn
 from motion_retargeting.data.representations.motion import MotionCollection, MotionData
 from motion_retargeting.data.representations.skeleton import SkeletonTopology
 from motion_retargeting.kinematics import ForwardKinematics
-from motion_retargeting.methods.dmp.config import DMPConfig, DMPModelConfig, DomainSpec
+from motion_retargeting.methods.dmp.config import DMPConfig, DMPModelConfig, DomainSpec, SkeletonSpec
 from motion_retargeting.methods.dmp.data import (
     DMPDataConfig,
+    DMPDataset,
+    SkeletonBatchSampler,
+    build_dmp_splits,
     build_from_collections,
     fit_statistics,
     resample_indices,
@@ -36,13 +40,14 @@ ROOT = Path(__file__).resolve().parents[1]
 TRAIN_SCRIPT = ROOT / "scripts" / "train.py"
 DMP_CONFIG = ROOT / "configs" / "methods" / "dmp.yaml"
 
-# The AMASS and CMU skeletons of the dataset groups in configs/methods/dmp.yaml.
+# The AMASS and CMU skeletons of the data sources in configs/methods/dmp.yaml.
 AMASS_PARENTS = [-1, 0, 0, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 9, 9, 12, 13, 14, 16, 17, 18, 19]
 CMU_PARENTS = [-1, 0, 1, 2, 3, 0, 5, 6, 7, 0, 9, 10, 11, 12, 13, 14, 11, 16, 17, 18, 11, 20, 21, 22]
 
 NETWORKS = ("offset_encoder", "motion_encoder", "decoder", "discriminator")
+GENERATOR_TERMS = ("reconstruction", "position", "root_position", "latent_consistency", "end_effector", "adversarial")
 
-BATCH_SIZE = 3
+BATCH_SIZE = 6
 WINDOW = 32
 NUM_BANKS = 2
 
@@ -63,42 +68,53 @@ def collection_for(parents, scales=(1.0, 1.0, 1.5)) -> MotionCollection:
     )
 
 
-def make_spec(parents) -> DomainSpec:
+def make_skeleton(parents) -> SkeletonSpec:
     num_joints = len(parents)
     offsets = 0.1 * torch.randn(NUM_BANKS, num_joints, 3)
     offsets[:, 0] = 0.0
     mean = torch.zeros(NUM_BANKS, num_joints + 1, 4)
     mean[:, :-1, 0] = 1.0
     std = 0.05 + 0.1 * torch.rand(NUM_BANKS, num_joints + 1, 4)
-    return DomainSpec(parents=torch.tensor(parents), offsets=offsets, mean=mean, std=std)
+    return SkeletonSpec(parents=torch.tensor(parents), offsets=offsets, mean=mean, std=std)
 
 
-def make_specs():
-    return {"group_a": make_spec(AMASS_PARENTS), "group_b": make_spec(CMU_PARENTS)}
+def make_spec(*parents) -> DomainSpec:
+    """ One motion domain of the given topologies, AMASS's and CMU's by default, each with its own banks. """
+    return DomainSpec(skeletons=tuple(make_skeleton(skeleton) for skeleton in (parents or (AMASS_PARENTS, CMU_PARENTS))))
 
 
-def make_batch(specs=None, window: int = WINDOW, batch_size: int = BATCH_SIZE):
-    """ The batch format of `DMPMotionDataset` once collated. """
-    specs = specs if specs is not None else make_specs()
+def make_batch(spec: DomainSpec, skeleton: int = 0, window: int = WINDOW, batch_size: int = BATCH_SIZE):
+    """ The batch format of `DMPDataset` once collated: windows of one topology, bank ids numbered in the domain. """
+    first_bank = sum(other.num_banks for other in spec.skeletons[:skeleton])
     return {
-        name: {
-            "motion": torch.randn(batch_size, window, spec.num_joints + 1, 4),
-            "bank_id": torch.randint(NUM_BANKS, (batch_size,)),
-        }
-        for name, spec in specs.items()
+        "motion": torch.randn(batch_size, window, spec.skeletons[skeleton].num_joints + 1, 4),
+        "bank_id": first_bank + torch.randint(spec.skeletons[skeleton].num_banks, (batch_size,)),
     }
 
 
-def make_method(specs=None, **cfg) -> DMPMethod:
-    return DMPMethod(DMPModelConfig(), specs if specs is not None else make_specs(), device="cpu", cfg=DMPConfig(**cfg))
+def make_method(spec=None, **cfg) -> DMPMethod:
+    return DMPMethod(DMPModelConfig(), spec if spec is not None else make_spec(), device="cpu", cfg=DMPConfig(**cfg))
 
 
 def generator_terms(metrics):
     """ The generator's terms among a train step's metrics: all but the discriminator's and the totals. """
-    return {
-        name: value for name, value in metrics.items()
-        if not name.startswith("total/") and not name.endswith("/discriminator")
+    return {name: value for name, value in metrics.items() if not name.startswith("total/") and name != "discriminator"}
+
+
+class Source:
+    """ A stand-in adapter: `name` loads one of the synthetic collections below. """
+    COLLECTIONS = {
+        "amass": lambda: collection_for(AMASS_PARENTS),
+        "cmu": lambda: collection_for(CMU_PARENTS),
+        # Another source of AMASS's topology, on two skeletons of its own.
+        "amass_tall": lambda: collection_for(AMASS_PARENTS, scales=(2.0, 2.5)),
     }
+
+    def __init__(self, name):
+        self.collection = self.COLLECTIONS[name]()
+
+    def load(self):
+        return self.collection
 
 
 class TestData:
@@ -170,16 +186,59 @@ class TestData:
         with pytest.raises(ValueError, match="Skeleton bank 2 has 0 window"):
             fit_statistics(dataset.motion, dataset.bank_ids, dataset.num_banks + 1)
 
-    def test_a_group_must_share_one_topology(self):
+    def test_a_skeleton_dataset_must_share_one_topology(self):
         with pytest.raises(ValueError, match="one skeleton topology"):
             build_from_collections([collection_for(AMASS_PARENTS), collection_for(CMU_PARENTS)], DMPDataConfig())
 
-    def test_spec_takes_the_banks_of_its_dataset(self):
-        dataset = build_from_collections([collection_for(AMASS_PARENTS)], DMPDataConfig())
-        spec = DomainSpec.from_dataset(dataset)
+    def test_specs_take_the_banks_of_their_datasets(self):
+        amass = build_from_collections([collection_for(AMASS_PARENTS)], DMPDataConfig())
+        cmu = build_from_collections([collection_for(CMU_PARENTS, scales=(1.0, 1.5, 2.0))], DMPDataConfig())
+        spec = DomainSpec.from_dataset(DMPDataset([amass, cmu]))
 
-        assert (spec.num_joints, spec.num_banks) == (22, 2)
-        assert spec.offsets is dataset.offsets and spec.mean is dataset.mean and spec.std is dataset.std
+        first, second = spec.skeletons
+        assert (first.num_joints, first.num_banks, second.num_joints, second.num_banks) == (22, 2, 24, 3)
+        assert first.offsets is amass.offsets and first.mean is amass.mean and first.std is amass.std
+        assert (spec.num_banks, spec.max_joints) == (5, 24)
+
+        # Bank ids number AMASS's banks, then CMU's.
+        skeletons, banks = spec.locate(torch.arange(5))
+        assert skeletons.tolist() == [0, 0, 1, 1, 1] and banks.tolist() == [0, 1, 0, 1, 2]
+
+    def test_one_block_of_several_sources_builds_one_dataset_spanning_all_their_banks(self, monkeypatch):
+        monkeypatch.setattr("motion_retargeting.methods.dmp.data.build_adapter", Source)
+        dataset_cfg = {"sources": ["amass", "cmu", "amass_tall"], "params": {"holdout_percent": 34}}
+        train, holdout = build_dmp_splits(dataset_cfg)
+
+        # One dataset each, of every source's windows: AMASS's topology (amass and amass_tall), then CMU's.
+        assert type(train) is DMPDataset and type(holdout) is DMPDataset
+        assert [skeleton.parents.tolist() for skeleton in train.skeletons] == [AMASS_PARENTS, CMU_PARENTS]
+        assert len(train) + len(holdout) == 9 + 9 + 6
+        # Bank ids span every source's banks: amass's two and amass_tall's two, then cmu's two.
+        assert train.num_banks == holdout.num_banks == 6
+        assert sorted({train[index]["bank_id"].item() for index in range(len(train))}) == list(range(6))
+        for index in range(len(train)):
+            item = train[index]
+            num_joints = len(AMASS_PARENTS) if item["bank_id"] < 4 else len(CMU_PARENTS)
+            assert item["motion"].shape == (64, num_joints + 1, 4)
+
+        spec = DomainSpec.from_dataset(train)
+        assert spec.num_banks == 6
+        tall = torch.stack([motion.offsets for motion in Source("amass_tall").load().motions])
+        assert torch.equal(spec.skeletons[0].offsets[2:], tall)
+        # The holdout is normalized with the training windows' statistics.
+        assert all(h.mean is t.mean and h.std is t.std for t, h in zip(train.skeletons, holdout.skeletons))
+
+    def test_every_batch_is_of_one_topology_and_every_window_in_one_batch(self, monkeypatch):
+        monkeypatch.setattr("motion_retargeting.methods.dmp.data.build_adapter", Source)
+        train, _ = build_dmp_splits({"sources": ["amass", "cmu"], "params": {"holdout_percent": 0}})
+
+        for shuffle in (True, False):
+            sampler = SkeletonBatchSampler(train, batch_size=4, shuffle=shuffle)
+            batches = list(sampler)
+            assert len(batches) == len(sampler) == 3 + 3
+            assert sorted(index for batch in batches for index in batch) == list(range(len(train)))
+            for batch in batches:
+                assert len({train[index]["motion"].shape for index in batch}) == 1
 
     @pytest.mark.parametrize("parents", [AMASS_PARENTS, CMU_PARENTS])
     def test_world_positions_are_the_joint_forward_kinematics_of_the_rows(self, parents):
@@ -209,6 +268,13 @@ class TestConfig:
         assert DMPModelConfig.from_dict(cfg["method"]["model"]) == DMPModelConfig()
         assert DMPConfig(**{**params, "betas": tuple(params["betas"])}) == DMPConfig()
 
+    def test_the_dataset_is_one_block_of_every_source(self):
+        dataset = yaml.safe_load(DMP_CONFIG.read_text())["dataset"]
+
+        assert set(dataset) == {"sources", "params"}
+        assert dataset["sources"] == ["amass", "cmu"]
+        assert DMPDataConfig(**dataset["params"]) == DMPDataConfig()
+
     def test_offset_channels_are_the_offset_encoders_channels_at_each_blocks_stage(self):
         cfg = DMPModelConfig()
         raw, pooled = cfg.offset_encoder.block1.in_channels, cfg.offset_encoder.block1.out_channels
@@ -220,139 +286,146 @@ class TestConfig:
 
 
 class TestModel:
-    def test_every_domain_shares_one_of_each_network(self):
+    def test_every_skeleton_shares_one_of_each_network(self):
         model = make_method().model
 
         assert type(model) is DMPModel
         assert tuple(name for name, _ in model.named_children()) == NETWORKS
         assert not any(isinstance(module, (nn.ModuleDict, nn.ModuleList)) for module in model.modules())
 
-    def test_the_networks_do_not_grow_with_the_domains(self):
-        one = make_method({"group_a": make_spec(AMASS_PARENTS)}).model
+    def test_the_networks_do_not_grow_with_the_skeletons(self):
+        one = make_method(make_spec(AMASS_PARENTS)).model
         two = make_method().model
 
         shapes = lambda model: [parameter.shape for parameter in model.generator_parameters()]
         assert shapes(one) == shapes(two)
-        # Only the discriminator's condition has an entry per domain.
-        assert (one.discriminator.domain.num_embeddings, two.discriminator.domain.num_embeddings) == (1, 2)
+        # Only the discriminator's input is as wide as the largest skeleton, and nothing is per skeleton.
+        assert (one.discriminator.max_joints, two.discriminator.max_joints) == (22, 24)
+        assert not any(isinstance(module, nn.Embedding) for module in two.modules())
 
-    def test_domains_share_the_latent_of_their_primitive_graph(self):
+    @pytest.mark.parametrize("skeleton", [0, 1])
+    def test_every_sample_is_retargeted_onto_a_bank_of_the_domain(self, skeleton):
+        torch.manual_seed(0)
         method = make_method()
-        state = method.forward_state(make_batch(method.domain_specs))
+        spec = method.domain_spec
+        state = method.forward_state(make_batch(spec, skeleton, batch_size=64))
 
-        for source in state.sources.values():
-            assert source.latent.shape == (BATCH_SIZE, 16, 8, WINDOW // 4)
-        assert set(state.routes) == {(source, destination) for source in state.sources for destination in state.sources}
-        for (source, destination), route in state.routes.items():
-            assert route.fake.shape == (BATCH_SIZE, WINDOW, method.domain_specs[destination].num_joints + 1, 4)
-            assert route.fake_latent.shape == state.sources[source].latent.shape
+        assert state.source.skeleton == skeleton
+        assert state.source.latent.shape == (64, 64, 8, WINDOW // 4)
+        # The routes split the batch by target topology, and their target banks are all of the domain's.
+        assert sorted(torch.cat([route.samples for route in state.routes]).tolist()) == list(range(64))
+        assert {(route.skeleton, bank) for route in state.routes for bank in route.target_ids.tolist()} == {
+            (0, 0), (0, 1), (1, 0), (1, 1),
+        }
+        for route in state.routes:
+            assert route.fake.shape == (len(route.samples), WINDOW, spec.skeletons[route.skeleton].num_joints + 1, 4)
+            assert route.fake_latent.shape == state.source.latent[route.samples].shape
 
     def test_a_retarget_is_posed_on_its_target_bank(self):
+        torch.manual_seed(0)
         method = make_method()
-        state = method.forward_state(make_batch(method.domain_specs))
-        spec = method.domain_specs["group_b"]
-        route = state.routes[("group_a", "group_b")]
+        state = method.forward_state(make_batch(method.domain_spec, batch_size=16))
 
-        # Bone lengths of the fake are the offsets of the bank drawn for each sample.
-        positions = route.fake_positions
-        parents = torch.tensor(CMU_PARENTS[1:])
-        ends = torch.where(parents[:, None] == 0, torch.zeros(3), positions[:, :, parents])
-        lengths = torch.linalg.vector_norm(positions[:, :, 1:] - ends, dim=-1)
-        expected = torch.linalg.vector_norm(spec.offsets[route.target_ids][:, 1:], dim=-1)
+        for route in state.routes:
+            # Bone lengths of the fake are the offsets of the bank drawn for each sample.
+            spec = method.domain_spec.skeletons[route.skeleton]
+            positions = route.fake_positions
+            parents = spec.parents[1:]
+            ends = torch.where(parents[:, None] == 0, torch.zeros(3), positions[:, :, parents])
+            lengths = torch.linalg.vector_norm(positions[:, :, 1:] - ends, dim=-1)
+            expected = torch.linalg.vector_norm(spec.offsets[route.target_ids][:, 1:], dim=-1)
 
-        assert torch.allclose(lengths, expected[:, None].expand_as(lengths), atol=1e-5)
+            assert torch.allclose(lengths, expected[:, None].expand_as(lengths), atol=1e-5)
 
-    def test_domains_on_different_primitive_graphs_are_rejected(self):
+    def test_skeletons_on_different_primitive_graphs_are_rejected(self):
         # A tail leaving the root: a seventh chain.
         tailed = AMASS_PARENTS + [0, 22]
 
         with pytest.raises(ValueError, match="same primitive graph"):
-            make_method({"group_a": make_spec(tailed), "group_b": make_spec(CMU_PARENTS)})
+            make_method(make_spec(tailed, CMU_PARENTS))
+
+    def test_a_batch_of_several_topologies_is_rejected(self):
+        method = make_method()
+        batch = make_batch(method.domain_spec)
+        batch["bank_id"][0] = 3  # One of CMU's banks, among AMASS's
+
+        with pytest.raises(ValueError, match="one skeleton topology"):
+            method.forward_state(batch)
 
 
 class TestTraining:
-    def test_train_step_updates_every_network(self):
+    @pytest.mark.parametrize("skeleton", [0, 1])
+    def test_train_step_updates_every_network(self, skeleton):
         torch.manual_seed(0)
         method = make_method()
         method.train()
 
         before = {name: parameter.clone() for name, parameter in method.model.named_parameters()}
-        metrics = method.train_step(make_batch(method.domain_specs))
+        metrics = method.train_step(make_batch(method.domain_spec, skeleton))
 
-        for domain in ("group_a", "group_b"):
-            for term in ("reconstruction", "position", "discriminator"):
-                assert f"{domain}/{term}" in metrics
-            for destination in ("group_a", "group_b"):
-                for term in ("latent_consistency", "adversarial"):
-                    assert f"{domain}_to_{destination}/{term}" in metrics
-        assert "total/generator" in metrics and "total/discriminator" in metrics
+        assert set(metrics) == {*GENERATOR_TERMS, "discriminator", "total/generator", "total/discriminator"}
         assert all(isinstance(value, float) and value == value for value in metrics.values())
 
         changed = {name for name, parameter in method.model.named_parameters() if not torch.equal(parameter, before[name])}
         for network in NETWORKS:
             assert any(name.startswith(f"{network}.") for name in changed)
-        # The discriminator was trained under both conditions.
-        assert not torch.isclose(method.model.discriminator.domain.weight, before["discriminator.domain.weight"]).all(dim=1).any()
         assert all(parameter.requires_grad for parameter in method.model.parameters())
 
-    def test_a_retarget_is_judged_as_its_destination_domain(self):
+    def test_one_discriminator_judges_every_retarget(self):
         torch.manual_seed(0)
         method = make_method()
-        state = method.forward_state(make_batch(method.domain_specs))
+        state = method.forward_state(make_batch(method.domain_spec, batch_size=16))
         discriminator = method.model.discriminator
-        assert method.domain_ids == {"group_a": 0, "group_b": 1}
+        assert len(state.routes) == 2
 
         judged = []
-        discriminator.register_forward_pre_hook(lambda module, args: judged.append((args[0].shape[2], args[1].tolist())))
+        discriminator.register_forward_pre_hook(lambda module, args: judged.append((len(args), args[0].shape[2])))
 
         generator = method.compute_generator_losses(state)
-        # One call per route, in route order: the destination's joints under the destination's condition.
-        assert judged == [(22, [0] * BATCH_SIZE), (24, [1] * BATCH_SIZE), (22, [0] * BATCH_SIZE), (24, [1] * BATCH_SIZE)]
+        # One call per route, in route order, on the positions alone.
+        assert judged == [(1, 22), (1, 24)]
 
-        fake = state.routes[("group_a", "group_b")].fake_positions
-        scores = discriminator(fake, torch.ones(BATCH_SIZE, dtype=torch.long))
-        assert scores.shape == (BATCH_SIZE, WINDOW - 14)
-        assert torch.isclose(generator["group_a_to_group_b/adversarial"], F.mse_loss(scores, torch.ones_like(scores)))
+        fakes = [discriminator(route.fake_positions) for route in state.routes]
+        scores = torch.cat(fakes)
+        assert scores.shape == (16, WINDOW - 14)
+        assert torch.isclose(generator["adversarial"], F.mse_loss(scores, torch.ones_like(scores)))
 
-        # Real CMU motion against everything retargeted into CMU, all under CMU's condition.
-        condition = torch.ones(BATCH_SIZE, dtype=torch.long)
-        real = discriminator(state.sources["group_b"].positions, condition)
-        fakes = discriminator(
-            torch.cat([fake, state.routes[("group_b", "group_b")].fake_positions]), torch.cat([condition, condition]),
-        )
-        expected = 0.5 * (F.mse_loss(real, torch.ones_like(real)) + F.mse_loss(fakes, torch.zeros_like(fakes)))
-        assert torch.isclose(method.compute_discriminator_losses(state)["group_b/discriminator"], expected)
+        # The batch's real motion against every retarget of it.
+        real = discriminator(state.source.positions)
+        expected = 0.5 * (F.mse_loss(real, torch.ones_like(real)) + F.mse_loss(scores, torch.zeros_like(scores)))
+        assert torch.isclose(method.compute_discriminator_losses(state)["discriminator"], expected)
 
     def test_generator_terms(self):
         torch.manual_seed(0)
         method = make_method(reconstruction_lambda=2.0, position_lambda=3.0, latent_consistency_lambda=5.0)
-        state = method.forward_state(make_batch(method.domain_specs))
+        state = method.forward_state(make_batch(method.domain_spec, batch_size=16))
         losses = method.compute_generator_losses(state)
 
-        source, route = state.sources["group_a"], state.routes[("group_a", "group_b")]
-        assert torch.isclose(losses["group_a/reconstruction"], 2.0 * F.mse_loss(source.reconstruction, source.motion))
-        assert torch.isclose(losses["group_a/position"], 3.0 * F.mse_loss(source.reconstruction_positions, source.positions))
-        assert torch.isclose(
-            losses["group_a_to_group_b/latent_consistency"], 5.0 * F.l1_loss(route.fake_latent, source.latent),
-        )
+        source = state.source
+        assert torch.isclose(losses["reconstruction"], 2.0 * F.mse_loss(source.reconstruction, source.motion))
+        assert torch.isclose(losses["position"], 3.0 * F.mse_loss(source.reconstruction_positions, source.positions))
+        # Every sample's retarget against its own latent.
+        fake = torch.cat([route.fake_latent for route in state.routes])
+        own = torch.cat([source.latent[route.samples] for route in state.routes])
+        assert torch.isclose(losses["latent_consistency"], 5.0 * F.l1_loss(fake, own))
 
     def test_end_effector_term(self):
         torch.manual_seed(0)
         method = make_method(end_effector_lambda=7.0)
-        batch = make_batch(method.domain_specs)
+        batch = make_batch(method.domain_spec, batch_size=16)
         state = method.forward_state(batch)
         losses = method.compute_generator_losses(state)
 
         # The leaves in chain order: on both skeletons the feet, the head and the hands.
-        ends = {"group_a": [10, 11, 15, 20, 21], "group_b": [4, 8, 15, 19, 23]}
+        ends = [[10, 11, 15, 20, 21], [4, 8, 15, 19, 23]]
         assert method.end_effectors == ends
 
-        def velocity(domain, motion, bank_ids):
+        def velocity(skeleton, motion, bank_ids):
             """ World end-effector displacement per frame, over the longest bone path from the root to one. """
-            spec = method.domain_specs[domain]
+            spec = method.domain_spec.skeletons[skeleton]
             lengths = torch.linalg.vector_norm(spec.offsets[bank_ids], dim=-1)
             paths = []
-            for joint in ends[domain]:
+            for joint in ends[skeleton]:
                 path = []
                 while joint != 0:
                     path.append(joint)
@@ -360,60 +433,64 @@ class TestTraining:
                 paths.append(lengths[:, path].sum(dim=1))
             height = torch.stack(paths).amax(dim=0)
 
-            world = method.world_positions(domain, motion, bank_ids)[:, :, ends[domain]]
+            world = method.world_positions(skeleton, motion, bank_ids)[:, :, ends[skeleton]]
             return (world[:, 1:] - world[:, :-1]) / height[:, None, None, None]
 
-        source, route = state.sources["group_a"], state.routes[("group_a", "group_b")]
+        source = state.source
+        own = velocity(0, source.motion, source.bank_ids)
         expected = 7.0 * F.mse_loss(
-            velocity("group_b", route.fake, route.target_ids), velocity("group_a", source.motion, source.bank_ids),
+            torch.cat([velocity(route.skeleton, route.fake, route.target_ids) for route in state.routes]),
+            torch.cat([own[route.samples] for route in state.routes]),
         )
         assert expected > 0
-        assert torch.isclose(losses["group_a_to_group_b/end_effector"], expected, rtol=1e-4)
+        assert torch.isclose(losses["end_effector"], expected, rtol=1e-4)
 
-        # Identical motions: a retarget that is its source's own motion on its source's own banks.
-        same = state.routes[("group_a", "group_a")]
-        same.target_ids, same.fake_positions = source.bank_ids, source.positions
-        assert method.compute_generator_losses(state)["group_a_to_group_a/end_effector"] == 0
+        # Identical motions: every retarget its source's own motion on its source's own bank.
+        same = make_method(make_spec(AMASS_PARENTS), end_effector_lambda=7.0)
+        state = same.forward_state(make_batch(same.domain_spec))
+        for route in state.routes:
+            route.target_ids, route.fake_positions = state.source.bank_ids[route.samples], state.source.positions[route.samples]
+        assert same.compute_generator_losses(state)["end_effector"] == 0
 
-        # Every route's term is in the objective the generator steps on.
+        # The term is in the objective the generator steps on.
         metrics = method.train_step(batch)
         terms = generator_terms(metrics)
-        assert all(f"{origin}_to_{destination}/end_effector" in terms for origin in ends for destination in ends)
+        assert "end_effector" in terms
         assert metrics["total/generator"] == pytest.approx(sum(terms.values()), rel=1e-4)
 
     def test_root_position_term(self):
         torch.manual_seed(0)
         method = make_method(root_position_lambda=3.0)
-        batch = make_batch(method.domain_specs)
+        batch = make_batch(method.domain_spec, skeleton=1)
         state = method.forward_state(batch)
-        source, spec = state.sources["group_b"], method.domain_specs["group_b"]
+        source, spec = state.source, method.domain_spec.skeletons[1]
 
         def root(motion):
             """ The global position row, denormalized, over the skeleton height of each sample's bank. """
             mean, std = spec.mean[source.bank_ids][:, None, -1, :3], spec.std[source.bank_ids][:, None, -1, :3]
-            return (motion[:, :, -1, :3] * std + mean) / method.heights["group_b"][source.bank_ids][:, None, None]
+            return (motion[:, :, -1, :3] * std + mean) / method.heights[1][source.bank_ids][:, None, None]
 
         expected = 3.0 * F.mse_loss(root(source.reconstruction), root(source.motion))
         assert expected > 0
-        assert torch.isclose(method.compute_generator_losses(state)["group_b/root_position"], expected, rtol=1e-4)
+        assert torch.isclose(method.compute_generator_losses(state)["root_position"], expected, rtol=1e-4)
 
         # The reconstruction equal to the input.
         source.reconstruction, source.reconstruction_positions = source.motion, source.positions
-        assert method.compute_generator_losses(state)["group_b/root_position"] == 0
+        assert method.compute_generator_losses(state)["root_position"] == 0
 
-        # Each domain's term is in the objective the generator steps on.
+        # The term is in the objective the generator steps on.
         metrics = method.train_step(batch)
         terms = generator_terms(metrics)
-        assert "group_a/root_position" in terms and "group_b/root_position" in terms
+        assert "root_position" in terms
         assert metrics["total/generator"] == pytest.approx(sum(terms.values()), rel=1e-4)
 
     def test_a_non_finite_update_is_skipped_with_a_warning(self):
         torch.manual_seed(0)
         method = make_method()
-        method.train_step(make_batch(method.domain_specs))  # Leaves its gradients behind.
+        method.train_step(make_batch(method.domain_spec))  # Leaves its gradients behind.
 
-        batch = make_batch(method.domain_specs)
-        batch["group_a"]["motion"][0, 0, 0, 0] = float("nan")
+        batch = make_batch(method.domain_spec)
+        batch["motion"][0, 0, 0, 0] = float("nan")
 
         before = {name: parameter.clone() for name, parameter in method.model.named_parameters()}
         with pytest.warns(UserWarning, match="Non-finite loss terms") as caught:
@@ -421,29 +498,28 @@ class TestTraining:
 
         # One warning per skipped update, naming its terms.
         generator, discriminator = [str(w.message) for w in caught if "Non-finite loss terms" in str(w.message)]
-        assert "total/generator step skipped" in generator and "group_a/reconstruction" in generator
-        assert "total/discriminator step skipped" in discriminator and "group_a/discriminator" in discriminator
+        assert "total/generator step skipped" in generator and "'reconstruction'" in generator
+        assert "total/discriminator step skipped" in discriminator and "'discriminator'" in discriminator
 
         for name, parameter in method.model.named_parameters():
             assert torch.equal(parameter, before[name])
             assert parameter.grad is None or not parameter.grad.any()
 
         # Training continues with the next batch.
-        metrics = method.train_step(make_batch(method.domain_specs))
+        metrics = method.train_step(make_batch(method.domain_spec))
         assert all(value == value for value in metrics.values())
         changed = {name for name, parameter in method.model.named_parameters() if not torch.equal(parameter, before[name])}
         for network in NETWORKS:
             assert any(name.startswith(f"{network}.") for name in changed)
 
-    @pytest.mark.parametrize("parents", [(AMASS_PARENTS,), (AMASS_PARENTS, CMU_PARENTS, CMU_PARENTS)], ids=["one", "three"])
-    def test_any_number_of_domains_trains_on_the_same_model(self, parents):
+    @pytest.mark.parametrize("parents", [(AMASS_PARENTS,), (AMASS_PARENTS, CMU_PARENTS)], ids=["one", "two"])
+    def test_any_number_of_topologies_trains_on_the_same_model(self, parents):
         torch.manual_seed(0)
-        specs = {f"group_{index}": make_spec(skeleton) for index, skeleton in enumerate(parents)}
-        method = make_method(specs)
+        method = make_method(make_spec(*parents))
 
-        metrics = method.train_step(make_batch(specs))
-        assert sum(name.endswith("/adversarial") for name in metrics) == len(parents) ** 2
-        assert sum(name.endswith("/discriminator") for name in metrics) == len(parents) + 1
+        for skeleton in range(len(parents)):
+            metrics = method.train_step(make_batch(method.domain_spec, skeleton))
+            assert set(generator_terms(metrics)) == set(GENERATOR_TERMS)
 
     def test_validation_step_leaves_parameters_alone(self):
         torch.manual_seed(0)
@@ -451,77 +527,113 @@ class TestTraining:
         method.eval()
 
         before = {name: parameter.clone() for name, parameter in method.model.named_parameters()}
-        metrics = method.validation_step(make_batch(method.domain_specs))
+        metrics = method.validation_step(make_batch(method.domain_spec, skeleton=1))
 
-        for domain in ("group_a", "group_b"):
-            for name in ("reconstruction_mse", "reconstruction_position_m"):
-                assert isinstance(metrics[f"{domain}/val/{name}"], float)
-            for name in ("latent_l1", "realism"):
-                assert isinstance(metrics[f"{domain}_to_group_b/val/{name}"], float)
+        assert set(metrics) == {
+            "val/reconstruction_mse", "val/reconstruction_position_m", "val/latent_l1", "val/realism",
+        }
+        assert all(isinstance(value, float) for value in metrics.values())
         for name, parameter in method.model.named_parameters():
             assert torch.equal(parameter, before[name])
 
-    def test_visualize_writes_one_animation_per_cross_domain_route(self, tmp_path):
+    def test_visualize_writes_one_animation_of_the_first_samples_retarget(self, tmp_path):
         method = make_method()
         method.eval()
 
-        method.visualize(make_batch(method.domain_specs, window=16), tmp_path)
+        batch = make_batch(method.domain_spec, skeleton=1, window=16)
+        method.visualize(batch, tmp_path)
 
-        assert sorted(path.name for path in tmp_path.iterdir()) == ["group_a_to_group_b.gif", "group_b_to_group_a.gif"]
+        name, = [path.name for path in tmp_path.iterdir()]
+        source, target = map(int, re.fullmatch(r"bank_(\d+)_to_bank_(\d+)\.gif", name).groups())
+        assert source == batch["bank_id"][0].item() and 0 <= target < method.domain_spec.num_banks
 
 
 class TestCheckpoints:
     def test_state_round_trips(self):
         torch.manual_seed(0)
         method = make_method()
-        method.train_step(make_batch(method.domain_specs))
+        method.train_step(make_batch(method.domain_spec))
 
         torch.manual_seed(1)
-        restored = make_method(method.domain_specs)
+        restored = make_method(method.domain_spec)
         restored.load_state_dict(method.state_dict())
 
         for name, value in method.model.state_dict().items():
             assert torch.equal(value, restored.model.state_dict()[name])
 
-    def test_a_checkpoint_of_other_domains_is_refused(self):
+    def test_a_checkpoint_of_another_setup_is_refused(self):
         method = make_method()
+        state = method.state_dict()
+        amass, cmu = method.domain_spec.skeletons
 
-        # The same domains in another order would swap the discriminator's conditions.
-        swapped = make_method(dict(reversed(list(method.domain_specs.items()))))
-        with pytest.raises(ValueError, match="DMP setup"):
-            swapped.load_state_dict(method.state_dict())
+        # The same topologies in another order would renumber the banks.
+        with pytest.raises(ValueError, match="DMP setup: its skeleton topologies differ"):
+            make_method(DomainSpec(skeletons=(cmu, amass))).load_state_dict(state)
 
-        with pytest.raises(ValueError, match="DMP setup"):
+        other_banks = SkeletonSpec(parents=amass.parents, offsets=amass.offsets + 0.01, mean=amass.mean, std=amass.std)
+        with pytest.raises(ValueError, match="DMP setup: its skeleton banks differ"):
+            make_method(DomainSpec(skeletons=(other_banks, cmu))).load_state_dict(state)
+
+        other_stats = SkeletonSpec(parents=cmu.parents, offsets=cmu.offsets, mean=cmu.mean, std=cmu.std * 2.0)
+        with pytest.raises(ValueError, match="DMP setup: its normalization statistics differ"):
+            make_method(DomainSpec(skeletons=(amass, other_stats))).load_state_dict(state)
+
+    def test_a_checkpoint_of_the_per_group_domains_is_refused(self):
+        method = make_method()
+        state = method.state_dict()
+
+        # What DMP saved while each dataset group was a domain of its own.
+        old = {**state, "metadata": {"method": "dmp", "domains": [["first", AMASS_PARENTS], ["second", CMU_PARENTS]]}}
+        with pytest.raises(ValueError, match="DMP setup: it was saved with separate dataset groups"):
+            method.load_state_dict(old)
+
+        with pytest.raises(ValueError, match="DMP setup: it is not a DMP checkpoint"):
             method.load_state_dict({"model": method.model.state_dict()})
 
 
 class TestRegistration:
-    def test_train_script_builds_the_method_from_its_config(self, tmp_path, monkeypatch):
-        class Source:
-            def __init__(self, name):
-                self.collection = collection_for({"amass": AMASS_PARENTS, "cmu": CMU_PARENTS}[name])
-
-            def load(self):
-                return self.collection
-
+    def run_train_script(self, tmp_path, monkeypatch, edit=lambda cfg: None):
+        """ The train script on `DMP_CONFIG`, as edited, run up to its training loop: the Trainer it built. """
         cfg = yaml.safe_load(DMP_CONFIG.read_text())
         cfg["device"] = "cpu"
         cfg["trainer"].update(batch_size=2, log_dir=str(tmp_path / "logs"), use_tensorboard=False, verbose=False)
+        edit(cfg)
         config = tmp_path / "config.yaml"
         config.write_text(yaml.safe_dump(cfg))
 
-        # The script is run up to its training loop, which is not started.
         built = []
-        monkeypatch.setattr(Trainer, "train", lambda self: built.append(self.method))
+        monkeypatch.setattr(Trainer, "train", lambda self: built.append(self))
         monkeypatch.setattr("motion_retargeting.methods.dmp.data.build_adapter", Source)
         monkeypatch.setattr(sys, "argv", ["train.py", "--config", str(config)])
         runpy.run_path(str(TRAIN_SCRIPT), run_name="__main__")
 
-        method, = built
+        trainer, = built
+        return trainer
+
+    def test_train_script_builds_the_method_from_its_config(self, tmp_path, monkeypatch):
+        trainer = self.run_train_script(tmp_path, monkeypatch)
+        method = trainer.method
+
         assert type(method) is DMPMethod and type(method.model) is DMPModel
         assert method.model_cfg == DMPModelConfig()
         assert isinstance(method.cfg, DMPConfig) and method.cfg.position_lambda == 100.0
-        assert {name: spec.parents.tolist() for name, spec in method.domain_specs.items()} == {
-            "group_a": AMASS_PARENTS, "group_b": CMU_PARENTS,
-        }
+        # One domain of both sources' banks.
+        assert [skeleton.parents.tolist() for skeleton in method.domain_spec.skeletons] == [AMASS_PARENTS, CMU_PARENTS]
+        assert method.domain_spec.num_banks == 4
         assert method.model.discriminator.max_joints == len(CMU_PARENTS)
+
+        # Its loaders batch one topology at a time, and a batch trains.
+        for loader in (trainer.train_loader, trainer.val_loader):
+            for batch in loader:
+                skeletons, _ = method.domain_spec.locate(batch["bank_id"])
+                assert (skeletons == skeletons[0]).all()
+                assert batch["motion"].shape[2] == method.domain_spec.skeletons[skeletons[0]].num_joints + 1
+        metrics = method.train_step(next(iter(trainer.train_loader)))
+        assert all(value == value for value in metrics.values())
+
+    def test_dmp_is_the_default_method(self, tmp_path, monkeypatch):
+        trainer = self.run_train_script(tmp_path, monkeypatch, edit=lambda cfg: cfg["method"].pop("name"))
+        assert type(trainer.method) is DMPMethod
+
+        with pytest.raises(ValueError, match="DMP is the only method"):
+            self.run_train_script(tmp_path, monkeypatch, edit=lambda cfg: cfg["method"].update(name="other"))

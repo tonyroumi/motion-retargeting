@@ -195,33 +195,30 @@ class Decoder(nn.Module):
 
 class PatchDiscriminator(nn.Module):
     """
-    One positional patch discriminator for every motion domain. It reads joint positions over a temporal
-    patch together with the domain they are judged as: that domain's embedding shifts the patch features,
-    so the same patch can be real for one domain and fake for another. Returns one sigmoid score per patch.
+    One positional patch discriminator for every skeleton: it reads joint positions over a temporal patch and
+    returns one sigmoid score per patch.
 
     Skeletons of fewer than `max_joints` joints are zero-padded to the input width.
     """
 
-    def __init__(self, num_domains: int, max_joints: int, hidden_dim: int = 256, kernel_size: int = 15):
+    def __init__(self, max_joints: int, hidden_dim: int = 256, kernel_size: int = 15):
         super().__init__()
 
         self.max_joints = max_joints
 
         self.conv1 = nn.Conv1d(max_joints * 3, hidden_dim, kernel_size=kernel_size)
-        self.domain = nn.Embedding(num_domains, hidden_dim)
         self.conv2 = nn.Conv1d(hidden_dim, hidden_dim // 2, kernel_size=1)
         self.conv3 = nn.Conv1d(hidden_dim // 2, 1, kernel_size=1)
         self.activation = nn.LeakyReLU(negative_slope=0.2)
 
-    def forward(self, positions: torch.Tensor, domain: torch.Tensor) -> torch.Tensor:
+    def forward(self, positions: torch.Tensor) -> torch.Tensor:
         """
         positions: [B, T, J, 3]
-        domain:    [B], long, the motion domain each sample is judged as
         returns:   [B, T - kernel_size + 1]
         """
         x = F.pad(positions, (0, 0, 0, self.max_joints - positions.shape[2]))
         x = x.flatten(2).transpose(1, 2)  # [B, max_joints * 3, T]
 
-        x = self.activation(self.conv1(x) + self.domain(domain).unsqueeze(-1))
+        x = self.activation(self.conv1(x))
         x = self.activation(self.conv2(x))
         return torch.sigmoid(self.conv3(x)).squeeze(1)

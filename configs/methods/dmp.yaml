@@ -1,27 +1,19 @@
 device: cuda
 
-# Every group is a motion domain: one skeleton topology with its skeleton banks. All of them share the
-# networks below and must pool onto the same primitive graph.
+# Every data source of the one motion domain. Their skeleton banks, of whatever topology, share the networks
+# below; every topology must pool onto the same primitive graph.
 dataset:
-  group_a:
-    sources:
-      - amass
-    params:
-      sequence_length: 64
-      stride: 32
-      target_fps: 30
-      holdout_percent: 5
-
-  group_b:
-    sources:
-      - cmu
-    params:
-      sequence_length: 64
-      stride: 32
-      target_fps: 30
-      holdout_percent: 5
+  sources:
+    - amass
+    - cmu
+  params:
+    sequence_length: 64
+    stride: 32
+    target_fps: 30
+    holdout_percent: 5
 
 method:
+  # DMP is the only method, and the default when no name is given.
   name: dmp
 
   model:

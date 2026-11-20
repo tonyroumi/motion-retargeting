@@ -12,12 +12,12 @@ import torch
 from .networks import BlockConfig, PatchDiscriminatorConfig
 
 if TYPE_CHECKING:
-    from .data import DMPMotionDataset
+    from .data import DMPDataset, DMPMotionDataset
 
 
 @dataclass(frozen=True)
-class DomainSpec:
-    """ One motion domain: a skeleton topology and its skeleton banks. """
+class SkeletonSpec:
+    """ One skeleton topology and its skeleton banks. """
     parents: torch.Tensor  # [J], root first with parent -1
     offsets: torch.Tensor  # [K, J, 3], metres
     mean: torch.Tensor     # [K, J + 1, 4]
@@ -31,13 +31,45 @@ class DomainSpec:
     def num_banks(self) -> int:
         return self.offsets.shape[0]
 
-    def to(self, device: torch.device) -> DomainSpec:
+    def to(self, device: torch.device) -> SkeletonSpec:
         """ The banks on `device`. The topology stays on the CPU, where the graph is computed from it. """
         return replace(self, offsets=self.offsets.to(device), mean=self.mean.to(device), std=self.std.to(device))
 
     @classmethod
-    def from_dataset(cls, dataset: DMPMotionDataset) -> DomainSpec:
+    def from_dataset(cls, dataset: DMPMotionDataset) -> SkeletonSpec:
         return cls(parents=dataset.parents, offsets=dataset.offsets, mean=dataset.mean, std=dataset.std)
+
+
+@dataclass(frozen=True)
+class DomainSpec:
+    """
+    The one motion domain: every skeleton topology of the data sources, with its skeleton banks. A bank id numbers
+    the banks of all topologies, topology after topology: those of `skeletons[0]` first, then those of
+    `skeletons[1]`, and so on.
+    """
+    skeletons: Tuple[SkeletonSpec, ...]
+
+    @property
+    def num_banks(self) -> int:
+        return sum(skeleton.num_banks for skeleton in self.skeletons)
+
+    @property
+    def max_joints(self) -> int:
+        return max(skeleton.num_joints for skeleton in self.skeletons)
+
+    def locate(self, bank_ids: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
+        """ Bank ids [B] -> (the topology of each, its bank id within that topology's banks), [B] each. """
+        sizes = torch.tensor([skeleton.num_banks for skeleton in self.skeletons], device=bank_ids.device)
+        starts = torch.cumsum(sizes, dim=0) - sizes
+        skeletons = torch.bucketize(bank_ids, starts, right=True) - 1
+        return skeletons, bank_ids - starts[skeletons]
+
+    def to(self, device: torch.device) -> DomainSpec:
+        return replace(self, skeletons=tuple(skeleton.to(device) for skeleton in self.skeletons))
+
+    @classmethod
+    def from_dataset(cls, dataset: DMPDataset) -> DomainSpec:
+        return cls(skeletons=tuple(SkeletonSpec.from_dataset(skeleton) for skeleton in dataset.skeletons))
 
 
 @dataclass
@@ -70,24 +102,24 @@ class BlocksConfig:
 def default_offset_encoder() -> BlocksConfig:
     """ Static: each edge's XYZ offset in, one frame. """
     return BlocksConfig(
-        block1=BlockConfig(in_channels=3, out_channels=6),
-        block2=BlockConfig(in_channels=6, out_channels=12),
+        block1=BlockConfig(in_channels=3, out_channels=16),
+        block2=BlockConfig(in_channels=16, out_channels=32),
     )
 
 
 def default_motion_encoder() -> BlocksConfig:
     """ Convolutional over time, each block halving the frames. Block i is injected the offsets of stage i. """
     return BlocksConfig(
-        block1=BlockConfig(in_channels=4, out_channels=8, offset_channels=3, kernel_size=15, time_scale=2),
-        block2=BlockConfig(in_channels=8, out_channels=16, offset_channels=6, kernel_size=15, time_scale=2),
+        block1=BlockConfig(in_channels=4, out_channels=32, offset_channels=3, kernel_size=15, time_scale=2),
+        block2=BlockConfig(in_channels=32, out_channels=64, offset_channels=16, kernel_size=15, time_scale=2),
     )
 
 
 def default_motion_decoder() -> BlocksConfig:
     """ The motion encoder mirrored: each block doubles the frames and is injected the offsets of its stage. """
     return BlocksConfig(
-        block1=BlockConfig(in_channels=16, out_channels=8, offset_channels=6, kernel_size=15, time_scale=2),
-        block2=BlockConfig(in_channels=8, out_channels=4, offset_channels=3, kernel_size=15, time_scale=2),
+        block1=BlockConfig(in_channels=64, out_channels=32, offset_channels=16, kernel_size=15, time_scale=2),
+        block2=BlockConfig(in_channels=32, out_channels=4, offset_channels=3, kernel_size=15, time_scale=2),
     )
 
 

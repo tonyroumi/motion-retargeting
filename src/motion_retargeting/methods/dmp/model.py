@@ -27,7 +27,7 @@ class DMPModel(nn.Module):
     position.
     """
 
-    def __init__(self, cfg: DMPModelConfig, num_domains: int, max_joints: int):
+    def __init__(self, cfg: DMPModelConfig, max_joints: int):
         super().__init__()
 
         self.cfg = cfg
@@ -35,7 +35,7 @@ class DMPModel(nn.Module):
         self.offset_encoder = Encoder(cfg.offset_encoder.block1, cfg.offset_encoder.block2)
         self.motion_encoder = Encoder(cfg.motion_encoder.block1, cfg.motion_encoder.block2)
         self.decoder = Decoder(cfg.motion_decoder.block1, cfg.motion_decoder.block2)
-        self.discriminator = PatchDiscriminator(num_domains, max_joints, **asdict(cfg.motion_discriminator))
+        self.discriminator = PatchDiscriminator(max_joints, **asdict(cfg.motion_discriminator))
 
     def encode_offsets(self, offsets: torch.Tensor, stages: List[Stage]) -> List[torch.Tensor]:
         """

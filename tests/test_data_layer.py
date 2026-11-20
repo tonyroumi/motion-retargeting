@@ -15,7 +15,6 @@ from motion_retargeting.data.adapters.amass import axis_angle_to_quaternion, zup
 from motion_retargeting.data.adapters.factory import ADAPTERS, build_adapter
 from motion_retargeting.data.builder import MotionDatasetBuilder, MotionDatasetBuilderConfig
 from motion_retargeting.data.dataset import MotionDataset, compute_stats, split_dataset
-from motion_retargeting.data.factory import build_datasets
 from motion_retargeting.data.utils import skeleton_height
 from motion_retargeting.kinematics.forward import ForwardKinematics
 from motion_retargeting.kinematics.quaternions import quat_apply
@@ -314,19 +313,6 @@ class TestBuilder:
         sources = [SyntheticAdapter("a", num_joints=4), SyntheticAdapter("b", num_joints=5)]
         with pytest.raises(ValueError):
             MotionDatasetBuilder(config).build(sources)
-
-    def test_build_datasets_from_config(self, monkeypatch):
-        adapters = {"a": SyntheticAdapter("a"), "b": SyntheticAdapter("b", num_joints=6)}
-        monkeypatch.setattr("motion_retargeting.data.factory.build_adapter", adapters.__getitem__)
-
-        datasets = build_datasets({
-            "group_a": {"sources": ["a"], "params": {"sequence_length": 16, "stride": 8}},
-            "group_b": {"sources": ["b"], "params": {"sequence_length": 16, "stride": 8}},
-        })
-
-        assert set(datasets) == {"group_a", "group_b"}
-        assert datasets["group_a"][0]["motion"].shape == (16, 5, 4)
-        assert datasets["group_b"][0]["motion"].shape == (16, 7, 4)
 
 
 class TestDataset:

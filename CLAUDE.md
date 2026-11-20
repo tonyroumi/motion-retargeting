@@ -32,10 +32,6 @@ A JEPA-based approach is planned as a follow-up direction (see README).
     skeleton (quaternion convention is `(w, x, y, z)` throughout)
   - `quaternions.py` — pure quaternion algebra primitives (`quat_normalize`, `quat_mul`,
     `quat_apply`, `quat_conjugate`)
-- `motion_retargeting/modules/`
-  - `base.py` — `MLP` building block (depends on the sibling `moveitmoveit` project for
-    activations)
-  - `positional_encoding.py` — sinusoidal transformer positional encoding
 - `motion_retargeting/config/paths.py`
   - `PATHS` — the single source of truth for the project's data/asset directory layout
 

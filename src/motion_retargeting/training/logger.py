@@ -62,11 +62,11 @@ class MetricLogger:
     def format_metrics(metrics: dict[str, float]) -> str:
         """
         Table of metrics with one column per group (the part of the key before "/") and
-        one row per term, e.g. {"group_a/reconstruction": 0.12, "total/generator": 0.5} ->
+        one row per term, e.g. {"val/reconstruction_mse": 0.12, "total/generator": 0.5} ->
 
-                               group_a     total
-            reconstruction      0.1200
-            generator                     0.5000
+                                       val       total
+            reconstruction_mse      0.1200
+            generator                           0.5000
 
         Keys without a "/" go in a "metrics" column; missing (group, term) cells stay blank.
         """

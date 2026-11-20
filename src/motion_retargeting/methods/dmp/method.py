@@ -7,7 +7,7 @@ from __future__ import annotations
 import warnings
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Dict, Tuple
+from typing import Any, Dict, List, Tuple
 
 import torch
 import torch.nn.functional as F
@@ -23,8 +23,9 @@ from .model import DMPModel
 
 @dataclass
 class SourceState:
-    """ One domain's batch, encoded and decoded back onto its own skeleton banks. """
-    bank_ids: torch.Tensor
+    """ The batch, all of one skeleton topology, encoded and decoded back onto its own skeleton banks. """
+    skeleton: int              # its topology, an index into `DomainSpec.skeletons`
+    bank_ids: torch.Tensor     # [B], each sample's bank among that topology's banks
     motion: torch.Tensor
     positions: torch.Tensor  # See `DMPMethod.positions`
     latent: torch.Tensor
@@ -34,9 +35,11 @@ class SourceState:
 
 @dataclass
 class RouteState:
-    """ One source -> destination retarget (same-domain routes included). """
-    target_ids: torch.Tensor   # [B], the destination bank each sample is retargeted onto
-    fake: torch.Tensor         # [B, T, J + 1, 4], normalized with the target bank's statistics
+    """ The samples of the batch retargeted onto banks of one skeleton topology (the source's own included). """
+    skeleton: int              # the target topology
+    samples: torch.Tensor      # [b], the samples of the batch retargeted onto it
+    target_ids: torch.Tensor   # [b], the bank each of them is retargeted onto, among that topology's banks
+    fake: torch.Tensor         # [b, T, J + 1, 4], normalized with the target bank's statistics
     fake_positions: torch.Tensor
     fake_latent: torch.Tensor  # fake re-encoded on its target bank
 
@@ -44,8 +47,8 @@ class RouteState:
 @dataclass
 class ForwardState:
     """ One generator forward and its kinematics; both optimizer steps of a train step reuse it. """
-    sources: Dict[str, SourceState]
-    routes: Dict[Tuple[str, str], RouteState]
+    source: SourceState
+    routes: List[RouteState]
 
 
 class DMPMethod(RetargetingMethod):
@@ -53,15 +56,15 @@ class DMPMethod(RetargetingMethod):
     DMP retargeting method. Owns the one model every skeleton shares (`DMPModel`) and the generator /
     discriminator optimizers.
 
-    A dataset group is a motion domain: a skeleton topology with its skeleton banks. The domains differ only
-    in what is passed to the model in a forward pass, their offsets and graph, and in the condition the
-    discriminator judges their motion under.
+    All data sources form one motion domain: the skeleton banks of every topology among them. Every sample is
+    retargeted from its bank onto a bank of that domain; the topologies differ only in what is passed to the
+    model in a forward pass, their offsets and graph.
     """
 
     def __init__(
         self,
         model_cfg: DMPModelConfig,
-        domain_specs: Dict[str, DomainSpec],
+        domain_spec: DomainSpec,
         learning_rate: float = 2e-4,
         device: str | torch.device = "cpu",
         cfg: DMPConfig | None = None,
@@ -73,25 +76,25 @@ class DMPMethod(RetargetingMethod):
 
         self.device = torch.device(device)
 
-        self.domain_specs = {name: spec.to(self.device) for name, spec in domain_specs.items()}
-        # The condition the discriminator judges each domain's motion under.
-        self.domain_ids = {name: index for index, name in enumerate(domain_specs)}
-        # Each domain's end effectors, and the skeleton height of each of its banks, [K].
-        self.end_effectors = {name: end_effectors(spec.parents.tolist()) for name, spec in domain_specs.items()}
-        self.heights = {
-            name: skeleton_height(spec.offsets, spec.parents.tolist()) for name, spec in self.domain_specs.items()
-        }
+        self.domain_spec = domain_spec.to(self.device)
+        # Each topology's end effectors, and the skeleton height of each of its banks, [K].
+        self.end_effectors = [end_effectors(skeleton.parents.tolist()) for skeleton in domain_spec.skeletons]
+        self.heights = [
+            skeleton_height(skeleton.offsets, skeleton.parents.tolist()) for skeleton in self.domain_spec.skeletons
+        ]
 
         # One latent space: a latent row means the same chain on every skeleton.
-        primitives = {name: skeleton_graph(spec.parents.tolist()).primitive for name, spec in domain_specs.items()}
-        if any(primitive != next(iter(primitives.values())) for primitive in primitives.values()):
-            raise ValueError(f"Domains must pool onto the same primitive graph, got: {primitives}")
+        primitives = [skeleton_graph(skeleton.parents.tolist()).primitive for skeleton in domain_spec.skeletons]
+        if any(primitive != primitives[0] for primitive in primitives):
+            raise ValueError(
+                "Every skeleton topology of the data sources must pool onto the same primitive graph, got: "
+                + ", ".join(
+                    f"{primitive} ({skeleton.num_joints} joints)"
+                    for primitive, skeleton in zip(primitives, domain_spec.skeletons)
+                )
+            )
 
-        self.model = DMPModel(
-            model_cfg,
-            num_domains=len(domain_specs),
-            max_joints=max(spec.num_joints for spec in domain_specs.values()),
-        ).to(self.device)
+        self.model = DMPModel(model_cfg, max_joints=domain_spec.max_joints).to(self.device)
 
         self.generator_optimizer = torch.optim.Adam(
             self.model.generator_parameters(), lr=learning_rate, betas=tuple(self.cfg.betas)
@@ -106,14 +109,14 @@ class DMPMethod(RetargetingMethod):
     def eval(self):
         self.model.eval()
 
-    def train_step(self, batch: Dict[str, Dict[str, torch.Tensor]]) -> Dict[str, float]:
+    def train_step(self, batch: Dict[str, torch.Tensor]) -> Dict[str, float]:
         """
         One generator forward, then in order:
           - generator (encoders + decoder) update, with discriminator parameters frozen; its adversarial
             gradient still flows through them
           - discriminator update, on the fakes of that same forward
         An update whose objective is not finite is skipped with a warning: its optimizer does not step.
-        Returns scalar metrics for logging, keyed "<domain or route>/<term>" (plus "total/...").
+        Returns scalar metrics for logging, keyed by term (plus "total/...").
         """
         state = self.forward_state(batch)
 
@@ -153,216 +156,235 @@ class DMPMethod(RetargetingMethod):
         return {**{name: loss.item() for name, loss in losses.items()}, total_name: total.item()}
 
     @torch.no_grad()
-    def validation_step(self, batch: Dict[str, Dict[str, torch.Tensor]]) -> Dict[str, float]:
+    def validation_step(self, batch: Dict[str, torch.Tensor]) -> Dict[str, float]:
         """
-        Unpaired diagnostics. "<domain>/val/<metric>", for the domain's own motion:
+        Unpaired diagnostics, "val/<metric>". For the batch's own motion:
           - reconstruction_mse:        the normalized rows
           - reconstruction_position_m: mean Euclidean joint position error, in metres
-        and "<source>_to_<destination>/val/<metric>", for every retarget:
+        and for its retargets:
           - latent_l1: between the source's latent and the retargeted motion's
-          - realism:   mean patch score of the retargeted motion, judged as the destination domain
+          - realism:   mean patch score of the retargeted motion
 
         There is no paired ground truth here: none of these is paired retarget accuracy.
         """
         state = self.forward_state(batch)
-        metrics = {}
+        source = state.source
 
-        for name, source in state.sources.items():
-            error = torch.linalg.vector_norm(source.reconstruction_positions - source.positions, dim=-1)
-            metrics[f"{name}/val/reconstruction_mse"] = F.mse_loss(source.reconstruction, source.motion).item()
-            metrics[f"{name}/val/reconstruction_position_m"] = error.mean().item()
-
-        for (source, destination), route in state.routes.items():
-            prefix = f"{source}_to_{destination}/val/"
-            metrics[prefix + "latent_l1"] = F.l1_loss(route.fake_latent, state.sources[source].latent).item()
-            metrics[prefix + "realism"] = self.discriminate(destination, route.fake_positions).mean().item()
-
-        return metrics
+        error = torch.linalg.vector_norm(source.reconstruction_positions - source.positions, dim=-1)
+        fake_latent, source_latent = self.route_latents(state)
+        return {
+            "val/reconstruction_mse": F.mse_loss(source.reconstruction, source.motion).item(),
+            "val/reconstruction_position_m": error.mean().item(),
+            "val/latent_l1": F.l1_loss(fake_latent, source_latent).item(),
+            "val/realism": self.route_scores(state).mean().item(),
+        }
 
     def set_discriminator_requires_grad(self, requires_grad: bool) -> None:
         for parameter in self.model.discriminator_parameters():
             parameter.requires_grad_(requires_grad)
 
-    def forward_state(self, batch: Dict[str, Dict[str, torch.Tensor]]) -> ForwardState:
+    def forward_state(self, batch: Dict[str, torch.Tensor]) -> ForwardState:
         """
-        batch: {domain: {"motion": [B, T, J + 1, 4], "bank_id": [B]}}
+        batch: {"motion": [B, T, J + 1, 4], "bank_id": [B]}, every sample of one skeleton topology (see
+        `data.SkeletonBatchSampler`), bank ids numbering the banks of the domain.
 
-        Reconstructs every domain on its own banks, then retargets it onto every domain, itself included,
-        on a uniformly drawn target bank per sample. Each domain's graph is computed here, once, and passed
-        to the shared networks wherever that domain's skeleton is encoded or decoded.
+        Reconstructs the batch on its own banks, then retargets every sample onto a bank drawn uniformly from all
+        banks of the domain, its own topology's included; the samples drawn onto one topology are decoded together.
+        Each topology's graph is computed here, once, and passed to the shared networks wherever its skeleton is
+        encoded or decoded.
         """
-        model = self.model
-        stages = {
-            name: skeleton_graph(spec.parents.tolist(), self.device).stages
-            for name, spec in self.domain_specs.items()
-        }
+        model, domain = self.model, self.domain_spec
+        stages = [skeleton_graph(skeleton.parents.tolist(), self.device).stages for skeleton in domain.skeletons]
 
-        sources = {}
-        for name, spec in self.domain_specs.items():
-            bank_ids, motion = batch[name]["bank_id"], batch[name]["motion"]
+        motion = batch["motion"]
+        skeletons, bank_ids = domain.locate(batch["bank_id"])
+        skeleton = int(skeletons[0])
+        if not (skeletons == skeleton).all():
+            raise ValueError("A DMP batch must be of one skeleton topology; batch it with data.SkeletonBatchSampler")
+        spec = domain.skeletons[skeleton]
 
-            offset_features = model.encode_offsets(spec.offsets[bank_ids], stages[name])
-            latent = model.encode(motion, stages[name], offset_features)
-            reconstruction = model.decode(latent, stages[name], offset_features)
+        offset_features = model.encode_offsets(spec.offsets[bank_ids], stages[skeleton])
+        latent = model.encode(motion, stages[skeleton], offset_features)
+        reconstruction = model.decode(latent, stages[skeleton], offset_features)
 
-            sources[name] = SourceState(
-                bank_ids=bank_ids,
-                motion=motion,
-                positions=self.positions(name, motion, bank_ids),
-                latent=latent,
-                reconstruction=reconstruction,
-                reconstruction_positions=self.positions(name, reconstruction, bank_ids),
-            )
+        source = SourceState(
+            skeleton=skeleton,
+            bank_ids=bank_ids,
+            motion=motion,
+            positions=self.positions(skeleton, motion, bank_ids),
+            latent=latent,
+            reconstruction=reconstruction,
+            reconstruction_positions=self.positions(skeleton, reconstruction, bank_ids),
+        )
 
-        routes = {}
-        for source, state in sources.items():
-            for destination, spec in self.domain_specs.items():
-                target_ids = torch.randint(spec.num_banks, state.bank_ids.shape, device=self.device)
+        target_skeletons, target_banks = domain.locate(
+            torch.randint(domain.num_banks, bank_ids.shape, device=self.device)
+        )
+        routes = []
+        for target, target_spec in enumerate(domain.skeletons):
+            samples = (target_skeletons == target).nonzero().flatten()
+            if samples.numel() == 0:
+                continue
+            target_ids = target_banks[samples]
 
-                offset_features = model.encode_offsets(spec.offsets[target_ids], stages[destination])
-                fake = model.decode(state.latent, stages[destination], offset_features)
+            offset_features = model.encode_offsets(target_spec.offsets[target_ids], stages[target])
+            fake = model.decode(latent[samples], stages[target], offset_features)
 
-                routes[(source, destination)] = RouteState(
-                    target_ids=target_ids,
-                    fake=fake,
-                    fake_positions=self.positions(destination, fake, target_ids),
-                    fake_latent=model.encode(fake, stages[destination], offset_features),
-                )
+            routes.append(RouteState(
+                skeleton=target,
+                samples=samples,
+                target_ids=target_ids,
+                fake=fake,
+                fake_positions=self.positions(target, fake, target_ids),
+                fake_latent=model.encode(fake, stages[target], offset_features),
+            ))
 
-        return ForwardState(sources=sources, routes=routes)
+        return ForwardState(source=source, routes=routes)
 
-    def world_positions(self, domain: str, motion: torch.Tensor, bank_ids: torch.Tensor) -> torch.Tensor:
-        """ Normalized motion [B, T, J + 1, 4] -> world joint positions [B, T, J, 3], on each sample's bank. """
-        spec = self.domain_specs[domain]
+    def world_positions(self, skeleton: int, motion: torch.Tensor, bank_ids: torch.Tensor) -> torch.Tensor:
+        """
+        Normalized motion [B, T, J + 1, 4] of topology `skeleton` -> world joint positions [B, T, J, 3], on each
+        sample's bank (among that topology's banks).
+        """
+        spec = self.domain_spec.skeletons[skeleton]
         denormalized = motion * spec.std[bank_ids][:, None] + spec.mean[bank_ids][:, None]
         return world_positions(denormalized, spec.offsets[bank_ids], spec.parents)
 
-    def positions(self, domain: str, motion: torch.Tensor, bank_ids: torch.Tensor) -> torch.Tensor:
+    def positions(self, skeleton: int, motion: torch.Tensor, bank_ids: torch.Tensor) -> torch.Tensor:
         """
         The positions the losses and the discriminator read, [B, T, J, 3] in metres: the root's world
         position, then every other joint relative to the root.
         """
-        return root_relative(self.world_positions(domain, motion, bank_ids))
+        return root_relative(self.world_positions(skeleton, motion, bank_ids))
 
-    def end_effector_velocity(self, domain: str, positions: torch.Tensor, bank_ids: torch.Tensor) -> torch.Tensor:
+    def end_effector_velocity(self, skeleton: int, positions: torch.Tensor, bank_ids: torch.Tensor) -> torch.Tensor:
         """
         Positions [B, T, J, 3] (see `positions`) -> every end effector's world displacement between frames,
         over the skeleton height of each sample's bank: [B, T - 1, E, 3].
         """
         # World: the root's position plus the root-relative one.
-        ends = positions[:, :, :1] + positions[:, :, self.end_effectors[domain]]
-        return (ends[:, 1:] - ends[:, :-1]) / self.heights[domain][bank_ids][:, None, None, None]
+        ends = positions[:, :, :1] + positions[:, :, self.end_effectors[skeleton]]
+        return (ends[:, 1:] - ends[:, :-1]) / self.heights[skeleton][bank_ids][:, None, None, None]
 
-    def discriminate(self, domain: str, positions: torch.Tensor) -> torch.Tensor:
-        """ Patch scores of positions [B, T, J, 3], judged as motion of `domain`: [B, T - kernel_size + 1]. """
-        condition = torch.full((positions.shape[0],), self.domain_ids[domain], device=positions.device)
-        return self.model.discriminator(positions, condition)
+    def route_latents(self, state: ForwardState) -> Tuple[torch.Tensor, torch.Tensor]:
+        """ Every retarget's re-encoded latent, and its source sample's latent, in route order: [B, ...] each. """
+        samples = torch.cat([route.samples for route in state.routes])
+        return torch.cat([route.fake_latent for route in state.routes]), state.source.latent[samples]
+
+    def route_scores(self, state: ForwardState, detach: bool = False) -> torch.Tensor:
+        """ Patch scores of every retarget, in route order: [B, T - kernel_size + 1]. """
+        return torch.cat([
+            self.model.discriminator(route.fake_positions.detach() if detach else route.fake_positions)
+            for route in state.routes
+        ])
 
     def compute_generator_losses(self, state: ForwardState) -> Dict[str, torch.Tensor]:
         """
-        Weighted generator terms, each logged on its own:
-          - "<domain>/reconstruction": the normalized rows of the motion decoded back onto its own bank
-          - "<domain>/position":       that reconstruction's joint positions
-          - "<domain>/root_position":  that reconstruction's root position, over the skeleton height of its bank
-        and on every "<source>_to_<destination>" route:
+        Weighted generator terms, each logged on its own. On the batch's own motion:
+          - reconstruction: the normalized rows of the motion decoded back onto its own bank
+          - position:       that reconstruction's joint positions
+          - root_position:  that reconstruction's root position, over the skeleton height of its bank
+        and on its retargets, every sample onto its drawn bank:
           - latent_consistency: L1 between the source's latent and the retargeted motion's, re-encoded
           - end_effector:       the retargeted motion's end-effector velocities against the source's, each
                                 over its own skeleton's height (see `end_effector_velocity`)
-          - adversarial:        the retargeted motion's patches, judged as the destination domain, pushed to 1
+          - adversarial:        the retargeted motion's patches pushed to 1
         """
         cfg = self.cfg
+        source = state.source
         losses = {}
 
-        for name, source in state.sources.items():
-            losses[f"{name}/reconstruction"] = cfg.reconstruction_lambda * F.mse_loss(
-                source.reconstruction, source.motion
-            )
-            losses[f"{name}/position"] = cfg.position_lambda * F.mse_loss(
-                source.reconstruction_positions, source.positions
-            )
-            # Entry 0 of the positions is the root's world position.
-            heights = self.heights[name][source.bank_ids][:, None, None]
-            losses[f"{name}/root_position"] = cfg.root_position_lambda * F.mse_loss(
-                source.reconstruction_positions[:, :, 0] / heights, source.positions[:, :, 0] / heights
-            )
+        losses["reconstruction"] = cfg.reconstruction_lambda * F.mse_loss(source.reconstruction, source.motion)
+        losses["position"] = cfg.position_lambda * F.mse_loss(source.reconstruction_positions, source.positions)
+        # Entry 0 of the positions is the root's world position.
+        heights = self.heights[source.skeleton][source.bank_ids][:, None, None]
+        losses["root_position"] = cfg.root_position_lambda * F.mse_loss(
+            source.reconstruction_positions[:, :, 0] / heights, source.positions[:, :, 0] / heights
+        )
 
-        for (source, destination), route in state.routes.items():
-            prefix = f"{source}_to_{destination}"
-            scores = self.discriminate(destination, route.fake_positions)
+        fake_latent, source_latent = self.route_latents(state)
+        losses["latent_consistency"] = cfg.latent_consistency_lambda * F.l1_loss(fake_latent, source_latent)
 
-            losses[f"{prefix}/latent_consistency"] = cfg.latent_consistency_lambda * F.l1_loss(
-                route.fake_latent, state.sources[source].latent
-            )
-            losses[f"{prefix}/end_effector"] = cfg.end_effector_lambda * F.mse_loss(
-                self.end_effector_velocity(destination, route.fake_positions, route.target_ids),
-                self.end_effector_velocity(source, state.sources[source].positions, state.sources[source].bank_ids),
-            )
-            losses[f"{prefix}/adversarial"] = cfg.adversarial_lambda * F.mse_loss(scores, torch.ones_like(scores))
+        source_velocity = self.end_effector_velocity(source.skeleton, source.positions, source.bank_ids)
+        losses["end_effector"] = cfg.end_effector_lambda * F.mse_loss(
+            torch.cat([
+                self.end_effector_velocity(route.skeleton, route.fake_positions, route.target_ids)
+                for route in state.routes
+            ]),
+            torch.cat([source_velocity[route.samples] for route in state.routes]),
+        )
+
+        scores = self.route_scores(state)
+        losses["adversarial"] = cfg.adversarial_lambda * F.mse_loss(scores, torch.ones_like(scores))
 
         return losses
 
     def compute_discriminator_losses(self, state: ForwardState) -> Dict[str, torch.Tensor]:
         """
-        Least-squares discriminator loss per domain, logged as "<domain>/discriminator": judged as that
-        domain, its real motion is pushed to 1 and every motion retargeted into it, detached, to 0.
+        Least-squares discriminator loss, logged as "discriminator": the batch's real motion is pushed to 1 and
+        every retarget of it, detached, to 0.
         """
-        losses = {}
-        for name, source in state.sources.items():
-            real = self.discriminate(name, source.positions)
-            fake = self.discriminate(name, torch.cat([
-                route.fake_positions.detach()
-                for (_, destination), route in state.routes.items()
-                if destination == name
-            ]))
-            losses[f"{name}/discriminator"] = 0.5 * (
-                F.mse_loss(real, torch.ones_like(real)) + F.mse_loss(fake, torch.zeros_like(fake))
-            )
-        return losses
+        real = self.model.discriminator(state.source.positions)
+        fake = self.route_scores(state, detach=True)
+        return {
+            "discriminator": 0.5 * (F.mse_loss(real, torch.ones_like(real)) + F.mse_loss(fake, torch.zeros_like(fake)))
+        }
 
     @torch.no_grad()
     def visualize(
         self,
-        batch: Dict[str, Dict[str, torch.Tensor]],
+        batch: Dict[str, torch.Tensor],
         save_dir: str | Path,
         fps: float = 30.0,
     ) -> None:
         """
-        Save one animation per cross-domain route of the batch's first sample: the source motion (left)
-        next to it on a drawn target bank (right), both in world positions, as
-        "<source>_to_<destination>.gif" in `save_dir`.
+        Save one animation of the batch's first sample: its motion (left) next to its retarget onto a drawn bank
+        (right), both in world positions, as "bank_<source>_to_bank_<target>.gif" in `save_dir`, with the banks
+        numbered in the domain.
         """
         save_dir = Path(save_dir)
         save_dir.mkdir(parents=True, exist_ok=True)
 
-        batch = {domain: {key: value[:1] for key, value in item.items()} for domain, item in batch.items()}
-        state = self.forward_state(batch)
+        state = self.forward_state({key: value[:1] for key, value in batch.items()})
+        source, (route,) = state.source, state.routes
+        domain = self.domain_spec
 
-        for (source, destination), route in state.routes.items():
-            if source == destination:
-                continue
+        left = self.world_positions(source.skeleton, source.motion, source.bank_ids)[0]
+        right = self.world_positions(route.skeleton, route.fake, route.target_ids)[0]
+        # Half a metre beyond the source, along X.
+        shift = (left[..., 0].max() - right[..., 0].min() + 0.5).item()
+        right = right + right.new_tensor([shift, 0.0, 0.0])
 
-            left = self.world_positions(source, state.sources[source].motion, state.sources[source].bank_ids)[0]
-            right = self.world_positions(destination, route.fake, route.target_ids)[0]
-            # Half a metre beyond the source, along X.
-            shift = (left[..., 0].max() - right[..., 0].min() + 0.5).item()
-            right = right + right.new_tensor([shift, 0.0, 0.0])
-
-            parents = self.domain_specs[source].parents.tolist() + [
-                parent + left.shape[1] if parent >= 0 else -1
-                for parent in self.domain_specs[destination].parents.tolist()
-            ]
-            visualize_motion(
-                torch.cat([left, right], dim=1),
-                parent_indices=parents,
-                fps=fps,
-                save_path=save_dir / f"{source}_to_{destination}.gif",
-            )
+        parents = domain.skeletons[source.skeleton].parents.tolist() + [
+            parent + left.shape[1] if parent >= 0 else -1
+            for parent in domain.skeletons[route.skeleton].parents.tolist()
+        ]
+        first_bank = lambda skeleton: sum(spec.num_banks for spec in domain.skeletons[:skeleton])
+        source_bank = first_bank(source.skeleton) + int(source.bank_ids[0])
+        target_bank = first_bank(route.skeleton) + int(route.target_ids[0])
+        visualize_motion(
+            torch.cat([left, right], dim=1),
+            parent_indices=parents,
+            fps=fps,
+            save_path=save_dir / f"bank_{source_bank}_to_bank_{target_bank}.gif",
+        )
 
     def checkpoint_metadata(self) -> Dict[str, Any]:
-        """ What a checkpoint was trained on: the domains, in the order the discriminator numbers them. """
+        """
+        What a checkpoint was trained on: the one motion domain, each skeleton topology with its banks' offsets and
+        normalization statistics, in the order the bank ids number them.
+        """
         return {
             "method": "dmp",
-            "domains": [[name, spec.parents.tolist()] for name, spec in self.domain_specs.items()],
+            "skeletons": [
+                {
+                    "parents": skeleton.parents.tolist(),
+                    "offsets": skeleton.offsets.cpu(),
+                    "mean": skeleton.mean.cpu(),
+                    "std": skeleton.std.cpu(),
+                }
+                for skeleton in self.domain_spec.skeletons
+            ],
         }
 
     def state_dict(self) -> Dict[str, Any]:
@@ -374,9 +396,29 @@ class DMPMethod(RetargetingMethod):
         }
 
     def load_state_dict(self, state_dict: Dict[str, Any]) -> None:
-        """ Rejects checkpoints of another method or of other domains rather than reusing their weights. """
-        if state_dict.get("metadata") != self.checkpoint_metadata():
-            raise ValueError("Checkpoint is incompatible with this DMP setup: its method or its domains differ")
+        """
+        Rejects, rather than reusing its weights, a checkpoint of another method, of the per-group domains DMP had
+        before the single motion domain, or of other skeleton topologies, banks or normalization statistics.
+        """
+        incompatible = "Checkpoint is incompatible with this DMP setup: "
+        saved = state_dict.get("metadata") or {}
+        if saved.get("method") != "dmp":
+            raise ValueError(incompatible + "it is not a DMP checkpoint")
+        if "skeletons" not in saved:
+            raise ValueError(
+                incompatible + "it was saved with separate dataset groups (domains), before DMP had one motion domain"
+            )
+
+        current = self.checkpoint_metadata()["skeletons"]
+        saved_skeletons = saved["skeletons"]
+        if [skeleton["parents"] for skeleton in saved_skeletons] != [skeleton["parents"] for skeleton in current]:
+            raise ValueError(incompatible + "its skeleton topologies differ")
+        for saved_skeleton, skeleton in zip(saved_skeletons, current):
+            if not torch.equal(saved_skeleton["offsets"].cpu(), skeleton["offsets"]):
+                raise ValueError(incompatible + "its skeleton banks differ")
+            for name in ("mean", "std"):
+                if not torch.equal(saved_skeleton[name].cpu(), skeleton[name]):
+                    raise ValueError(incompatible + "its normalization statistics differ")
 
         self.model.load_state_dict(state_dict["model"])
         self.generator_optimizer.load_state_dict(state_dict["generator_optimizer"])

@@ -8,16 +8,20 @@ channel. A skeleton of J joints so has J + 1 rows of 4 channels, whatever J is.
 
 A "skeleton bank" is the set of clips whose offsets are exactly equal. Each bank has its own statistics:
 its windows are split into train and holdout first, and the statistics are fit on its training windows alone.
+
+All data sources form one motion domain (`DMPDataset`): the banks of every skeleton topology among them. A batch
+stacks windows of one topology, since topologies differ in their number of rows (`SkeletonBatchSampler`).
 """
 
 from __future__ import annotations
 
+import bisect
 from dataclasses import dataclass
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, Iterator, List, Optional, Tuple
 
 import torch
 import torch.nn.functional as F
-from torch.utils.data import Dataset
+from torch.utils.data import Dataset, Sampler
 
 from motion_retargeting.data.adapters.factory import build_adapter
 from motion_retargeting.data.representations.motion import MotionCollection
@@ -48,7 +52,7 @@ def resample_indices(num_frames: int, fps: float, target_fps: float) -> torch.Te
 
 class DMPMotionDataset(Dataset):
     """
-    Each sample is a window of one skeleton bank:
+    The windows of one skeleton topology. Each sample is a window of one skeleton bank:
       - motion:   [W, J + 1, 4], z-score normalized per channel with its bank's statistics
       - bank_id:  scalar long, index into `offsets` / `mean` / `std`
     """
@@ -111,13 +115,13 @@ def fit_statistics(motion: torch.Tensor, bank_ids: torch.Tensor, num_banks: int)
 
 def build_from_collections(collections: List[MotionCollection], config: DMPDataConfig) -> DMPMotionDataset:
     """
-    Windows, skeleton banks and statistics of one domain; every collection shares one topology. The
+    Windows, skeleton banks and statistics of one skeleton topology, which every collection shares. The
     statistics here cover all windows; `split_holdout` replaces them with the training windows' own.
     """
     parents = collections[0].topology.parents
     for collection in collections[1:]:
         if not torch.equal(collection.topology.parents, parents):
-            raise ValueError("All sources in a group must share one skeleton topology")
+            raise ValueError("All collections of a DMPMotionDataset must share one skeleton topology")
 
     windows: List[torch.Tensor] = []
     bank_ids: List[int] = []
@@ -177,15 +181,85 @@ def split_holdout(dataset: DMPMotionDataset, holdout_percent: int = 5) -> Tuple[
     return train, holdout
 
 
-def build_dmp_splits(dataset_cfg: Dict[str, Any]) -> Tuple[Dict[str, DMPMotionDataset], Dict[str, DMPMotionDataset]]:
-    """ {domain: train}, {domain: holdout} from the `dataset` section of the config. """
-    train_datasets, holdout_datasets = {}, {}
-    for name, group_cfg in dataset_cfg.items():
-        config = DMPDataConfig(**(group_cfg.get("params") or {}))
-        collections = [build_adapter(source).load() for source in group_cfg["sources"]]
+class DMPDataset(Dataset):
+    """
+    The one motion domain: the windows of every skeleton topology (`skeletons`, one `DMPMotionDataset` each), with
+    the banks of all of them numbered in that order (see `config.DomainSpec`). Each sample is that of its
+    topology's dataset, its "bank_id" the bank's number in the domain.
+    """
 
+    def __init__(self, skeletons: List[DMPMotionDataset]):
+        self.skeletons = skeletons
+        # Each topology's first window and first bank, in the numbering of the domain.
+        self.window_starts = [0]
+        self.bank_starts = [0]
+        for skeleton in skeletons[:-1]:
+            self.window_starts.append(self.window_starts[-1] + len(skeleton))
+            self.bank_starts.append(self.bank_starts[-1] + skeleton.num_banks)
+
+    @property
+    def num_banks(self) -> int:
+        return sum(skeleton.num_banks for skeleton in self.skeletons)
+
+    def __len__(self) -> int:
+        return sum(len(skeleton) for skeleton in self.skeletons)
+
+    def __getitem__(self, idx: int) -> Dict[str, torch.Tensor]:
+        skeleton = bisect.bisect_right(self.window_starts, idx) - 1
+        item = self.skeletons[skeleton][idx - self.window_starts[skeleton]]
+        return {"motion": item["motion"], "bank_id": item["bank_id"] + self.bank_starts[skeleton]}
+
+
+class SkeletonBatchSampler(Sampler[List[int]]):
+    """
+    Batches of `DMPDataset` windows, every batch of one skeleton topology. Each window is in one batch per epoch. With
+    `shuffle`, every topology's windows are shuffled and the batches of all topologies come in a random order; without
+    it, in order.
+    """
+
+    def __init__(self, dataset: DMPDataset, batch_size: int, shuffle: bool = True):
+        self.dataset = dataset
+        self.batch_size = batch_size
+        self.shuffle = shuffle
+
+    def __iter__(self) -> Iterator[List[int]]:
+        batches = []
+        for skeleton, start in zip(self.dataset.skeletons, self.dataset.window_starts):
+            order = torch.randperm(len(skeleton)) if self.shuffle else torch.arange(len(skeleton))
+            batches.extend((start + order[i:i + self.batch_size]).tolist() for i in range(0, len(skeleton), self.batch_size))
+        if self.shuffle:
+            batches = [batches[i] for i in torch.randperm(len(batches)).tolist()]
+        return iter(batches)
+
+    def __len__(self) -> int:
+        return sum(-(-len(skeleton) // self.batch_size) for skeleton in self.dataset.skeletons)
+
+
+def build_dmp_splits(dataset_cfg: Dict[str, Any]) -> Tuple[DMPDataset, DMPDataset]:
+    """
+    (train, holdout) from the `dataset` section of the config: `sources`, every data source of the one motion
+    domain, and `params` (`DMPDataConfig`). Sources of the same skeleton topology share its dataset, and the
+    topologies come in the order of the sources that first have them.
+    """
+    config = DMPDataConfig(**(dataset_cfg.get("params") or {}))
+
+    topologies: List[Tuple[List[str], List[MotionCollection]]] = []
+    for source in dataset_cfg["sources"]:
+        collection = build_adapter(source).load()
+        for names, collections in topologies:
+            if torch.equal(collections[0].topology.parents, collection.topology.parents):
+                names.append(source)
+                collections.append(collection)
+                break
+        else:
+            topologies.append(([source], [collection]))
+
+    train_datasets, holdout_datasets = [], []
+    for names, collections in topologies:
         dataset = build_from_collections(collections, config)
-        print(f"[DMPData] {name}: {len(dataset)} windows, {dataset.num_banks} skeleton banks")
+        print(f"[DMPData] {', '.join(names)}: {len(dataset)} windows, {dataset.num_banks} skeleton banks")
 
-        train_datasets[name], holdout_datasets[name] = split_holdout(dataset, config.holdout_percent)
-    return train_datasets, holdout_datasets
+        train, holdout = split_holdout(dataset, config.holdout_percent)
+        train_datasets.append(train)
+        holdout_datasets.append(holdout)
+    return DMPDataset(train_datasets), DMPDataset(holdout_datasets)

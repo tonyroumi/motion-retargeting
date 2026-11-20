@@ -1,7 +1,7 @@
 """
-Reference dataset adapters on synthetic BVHs, through the shared builder and each method's data view.
+Reference dataset adapters on synthetic BVHs, through the shared builder.
 
-Set PAN_REFERENCE_ROOT to a checkout of the PAN reference to also run on its demo clips.
+Set PAN_REFERENCE_ROOT to a checkout of the PAN authors' reference code to also run on its demo clips.
 """
 
 from __future__ import annotations
@@ -18,28 +18,16 @@ matplotlib.use("Agg")
 
 import pytest
 import torch
-import yaml
 from scipy.spatial.transform import Rotation
 
 from motion_retargeting.data.adapters import DogAdapter, LAFAN1Adapter, MixamoAdapter, MixamoGroupBAdapter, base
 from motion_retargeting.data.adapters.factory import build_adapter
 from motion_retargeting.data.builder import MotionDatasetBuilder, MotionDatasetBuilderConfig
-from motion_retargeting.data.factory import build_datasets
 from motion_retargeting.kinematics.forward import ForwardKinematics
 from motion_retargeting.kinematics.quaternions import quat_apply
-from motion_retargeting.methods.pan.config import DomainSpec, PANConfig, PANModelConfig
-from motion_retargeting.methods.pan.data import build_splits
-from motion_retargeting.methods.pan.masks import labeled_parts
-from motion_retargeting.methods.pan.method import PANMethod
-from motion_retargeting.methods.san import kinematics as san_kinematics
-from motion_retargeting.methods.san.config import DomainSpec as SANDomainSpec, SANConfig, SANModelConfig
-from motion_retargeting.methods.san.data import build_san_splits
-from motion_retargeting.methods.san.method import SANMethod
-from pan_reference_support import FIXTURE_23, FIXTURE_28
 
 pytest.importorskip("bvhio")
 
-CONFIGS = Path(__file__).resolve().parents[1] / "configs" / "methods"
 REFERENCE = os.environ.get("PAN_REFERENCE_ROOT")
 
 NUM_FRAMES = 100
@@ -430,127 +418,6 @@ class TestMixamo:
         )
         with pytest.warns(UserWarning, match="incomplete"), pytest.raises(ValueError, match="moving offset"):
             MixamoAdapter().load()
-
-
-def group(source, stride):
-    return {"sources": [source], "params": {"sequence_length": 64, "stride": stride, "target_fps": 30}}
-
-
-class TestBuilderRegression:
-    """ Loaded clips survive the shared builder as [N, 64, J + 1, 4]. """
-
-    def test_mixamo_windows(self, isolated_data_root):
-        for character, tree in (("Aj", mixamo_a_tree()), ("Malcolm_m", mixamo_b_tree())):
-            write_bvh(isolated_data_root / "raw" / "mixamo" / character / "clip.bvh", tree, num_frames=200)
-
-        with pytest.warns(UserWarning, match="incomplete"):
-            datasets = build_datasets({"group_a": group("mixamo_a", 32), "group_b": group("mixamo_b", 32)})
-
-        # (200 - 1 - 64) // 32 + 1 = 5 windows.
-        assert datasets["group_a"].motion.shape == (5, 64, 24, 4)
-        assert datasets["group_b"].motion.shape == (5, 64, 29, 4)
-
-    def test_lafan_dog_windows(self, isolated_data_root):
-        write_bvh(isolated_data_root / "raw" / "lafan1" / "clip.bvh", lafan_tree(), num_frames=200)
-        write_bvh(isolated_data_root / "raw" / "dog" / "clip.bvh", dog_tree(), num_frames=200)
-
-        with pytest.warns(UserWarning):
-            datasets = build_datasets({"group_a": group("lafan1", 20), "group_b": group("dog", 20)})
-
-        # (200 - 1 - 64) // 20 + 1 = 7 windows.
-        assert datasets["group_a"].motion.shape == (7, 64, 23, 4)
-        assert datasets["group_b"].motion.shape == (7, 64, 22, 4)
-        assert sorted(datasets["group_a"].body_joints) == sorted(datasets["group_b"].body_joints)
-
-
-class TestPAN:
-    """ PAN follows the official Mixamo path: the sources it can train on are labeled with six body parts. """
-
-    def test_mixamo_trains_through_pan_yaml(self, isolated_data_root):
-        for character, tree in (("Aj", mixamo_a_tree()), ("Malcolm_m", mixamo_b_tree())):
-            write_bvh(isolated_data_root / "raw" / "mixamo" / character / "clip.bvh", tree, num_frames=400)
-
-        with (CONFIGS / "pan.yaml").open() as f:
-            cfg = yaml.safe_load(f)
-        cfg["dataset"]["group_a"]["sources"] = ["mixamo_a"]
-        cfg["dataset"]["group_b"]["sources"] = ["mixamo_b"]
-
-        with pytest.warns(UserWarning, match="incomplete"):
-            train_datasets, _ = build_splits(cfg["dataset"])
-
-        # An untrained decoder need not produce contact frames, so every frame is selected here.
-        params = {**cfg["method"]["params"], "contact_threshold": 1e6}
-        method = PANMethod(
-            model_cfg=PANModelConfig.from_dict(cfg["method"]["model"]),
-            domain_specs={name: DomainSpec.from_dataset(dataset) for name, dataset in train_datasets.items()},
-            device="cpu",
-            cfg=PANConfig(**params),
-        )
-
-        # The official masks are only right on the official joint order.
-        assert method.domain_specs["group_a"].parents.tolist() == [-1, *FIXTURE_23[1:]]
-        assert method.domain_specs["group_b"].parents.tolist() == [-1, *FIXTURE_28[1:]]
-        assert train_datasets["group_a"][0]["motion"].shape == (64, 4 * 22 + 3)
-
-        batches = {name: next(iter(torch.utils.data.DataLoader(dataset, batch_size=2))) for name, dataset in train_datasets.items()}
-        metrics = method.train_step(batches)
-        assert math.isfinite(metrics["total/generator"])
-        assert math.isfinite(metrics["total/discriminator"])
-
-    def test_mixamo_labels_are_accepted_and_the_three_part_lafan_dog_labels_are_refused(self, isolated_data_root):
-        for character, tree in (("Aj", mixamo_a_tree()), ("Malcolm_m", mixamo_b_tree())):
-            write_bvh(isolated_data_root / "raw" / "mixamo" / character / "clip.bvh", tree)
-        write_bvh(isolated_data_root / "raw" / "lafan1" / "clip.bvh", lafan_tree())
-        write_bvh(isolated_data_root / "raw" / "dog" / "clip.bvh", dog_tree())
-
-        with pytest.warns(UserWarning):
-            mixamo_a, mixamo_b = MixamoAdapter().load(), MixamoGroupBAdapter().load()
-            lafan, dog = LAFAN1Adapter().load(), DogAdapter().load()
-
-        for collection in (mixamo_a, mixamo_b):
-            topology = collection.topology
-            assert len(labeled_parts(topology.body_joints, topology.num_joints)) == 6
-        for collection in (lafan, dog):
-            topology = collection.topology
-            with pytest.raises(ValueError, match="body parts"):
-                labeled_parts(topology.body_joints, topology.num_joints)
-
-
-class TestSAN:
-    """ SAN follows the same official Mixamo topology: six-chain humanoids only. """
-
-    def test_mixamo_trains_through_san_yaml(self, isolated_data_root):
-        for character, tree in (("Aj", mixamo_a_tree()), ("Malcolm_m", mixamo_b_tree())):
-            write_bvh(isolated_data_root / "raw" / "mixamo" / character / "clip.bvh", tree, num_frames=400)
-
-        with (CONFIGS / "san.yaml").open() as f:
-            cfg = yaml.safe_load(f)
-        cfg["dataset"]["group_a"]["sources"] = ["mixamo_a"]
-        cfg["dataset"]["group_b"]["sources"] = ["mixamo_b"]
-
-        with pytest.warns(UserWarning, match="incomplete"):
-            train_datasets, _ = build_san_splits(cfg["dataset"])
-
-        # An untrained decoder need not produce contact frames, so every frame is selected here.
-        params = {**cfg["method"]["params"], "contact_velocity_threshold": 1e6}
-        method = SANMethod(
-            model_cfg=SANModelConfig.from_dict(cfg["method"]["model"]),
-            domain_specs={name: SANDomainSpec.from_dataset(dataset) for name, dataset in train_datasets.items()},
-            device="cpu",
-            cfg=SANConfig(**params),
-        )
-
-        batches = {name: next(iter(torch.utils.data.DataLoader(dataset, batch_size=2))) for name, dataset in train_datasets.items()}
-        metrics = method.train_step(batches)
-        assert math.isfinite(metrics["total/generator"])
-        assert math.isfinite(metrics["total/discriminator"])
-
-    def test_the_dog_is_refused(self, isolated_data_root):
-        write_bvh(isolated_data_root / "raw" / "dog" / "clip.bvh", dog_tree())
-        with pytest.warns(UserWarning, match="train split"):
-            dog = DogAdapter().load()
-        with pytest.raises(ValueError, match="body parts"):
-            san_kinematics.humanoid_chains(dog.topology.parents)
 
 
 @pytest.mark.skipif(REFERENCE is None, reason="PAN_REFERENCE_ROOT is not set")

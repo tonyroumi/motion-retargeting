@@ -1,8 +1,8 @@
 # Training on the PAN authors' datasets
 
 These sources load the datasets of the [PAN reference implementation](https://github.com/hlcdyy/pan-motion-retargeting)
-into this repo's `MotionData`. PAN and SAN each build their edge and absolute-root windows from them. The shared
-`MotionDatasetBuilder` can also window them, but neither method's training uses it. The datasets are not downloaded by
+into this repo's `MotionData`. DMP builds its windows from them (`methods/dmp/data.py`). The shared
+`MotionDatasetBuilder` can also window them, but DMP's training does not use it. The datasets are not downloaded by
 this repo.
 
 ## Raw data
@@ -26,24 +26,17 @@ Paths are relative to the repo root. The `data/` directory is git-ignored.
 
 ## Training
 
-`configs/methods/pan.yaml` and `configs/methods/san.yaml` are the only training configs. To train on Mixamo, point a config's
-groups at these sources:
+`configs/methods/dmp.yaml` is the only training config. To train on Mixamo, list these sources in its dataset block:
 
 ```yaml
 dataset:
-  group_a:
-    sources: [mixamo_a]
-  group_b:
-    sources: [mixamo_b]
+  sources: [mixamo_a, mixamo_b]
 ```
 
-and keep the rest of the file. Both methods follow the official Mixamo path. SAN needs the six-chain humanoid topology (`humanoid_chains` in
-`methods/san/kinematics.py`); `mixamo_a`, `mixamo_b` and `lafan1` have it. **The dog does not: its tail makes a seventh
-chain, so SAN refuses that skeleton with an error.** PAN takes its six body parts from the topology's manually labeled
-`body_joints` (left leg, right leg, spine, head, left arm, right arm, keys 0 to 5), so it needs a source labeled that way:
-`mixamo_a` and `mixamo_b` are, while the `lafan1` and `dog` adapters label three parts and PAN refuses them with an error.
-PAN's official LAFAN1/dog path is a different computation and is not implemented here. The `lafan1` and `dog` loaders still load their clips,
-and the shared builder can still window them.
+and keep the rest of the file. Every listed source joins the one motion domain, whatever its skeleton, and may be listed
+alongside `amass` and `cmu`. DMP needs every skeleton to pool onto the same primitive graph, the six-chain humanoid:
+`mixamo_a`, `mixamo_b` and `lafan1` do. **The dog does not: its tail makes a seventh chain, so DMP refuses a config that
+lists it with the other sources, with an error.**
 
 ## What the adapters do
 
@@ -57,7 +50,7 @@ and the shared builder can still window them.
 **LAFAN and dog root frames.** The builder reads heading from the root's local +X, and neither file gives it a forward
 axis there. LAFAN authors its hips with +X up the spine and +Y forward. The dog has +Y up and +X pointing at its tail. Each
 adapter moves a fixed half turn out of the root and into its children, which leaves world joint positions unchanged.
-Afterwards both are +X forward, +Y up, +Z right, so both domains' canonical root velocity is +X when walking forward.
+Afterwards both are +X forward, +Y up, +Z right, so both sources' canonical root velocity is +X when walking forward.
 
 **Mixamo root frame.** Mixamo is world-aligned at identity with the character facing +Z, like AMASS, CMU and BANDAI;
 both Mixamo groups share that frame (checked on the reference's Mixamo clips). Like those adapters, the Mixamo adapters
@@ -66,8 +59,7 @@ so they too are +X forward, +Y up, +Z right. The adapters warn if a clip's root 
 
 ## Differences from the reference, shared builder only
 
-PAN's and SAN's windows follow their official Mixamo computations; see the README for what remains different. These
-differences apply only to windows from the shared `MotionDatasetBuilder`, which neither method's training uses:
+These differences apply only to windows from the shared `MotionDatasetBuilder`, which DMP's training does not use:
 
 | | Reference | Shared builder |
 |---|---|---|
@@ -100,5 +92,5 @@ code comment says its dog data is 60 Hz, so `target_fps: 30` matches on the trai
 60 Hz. The demo clip stays at 30 Hz here, where the reference's demo would reduce it to 15 Hz.
 
 `skeleton_height` in `data/utils.py` measures the rest pose along an axis. It does not give a body height for LAFAN1 or the
-dog, whose identity pose is not standing. PAN's training losses do not use it; they use `path_heights` in
-`methods/pan/kinematics.py`.
+dog, whose identity pose is not standing. DMP's losses do not use it; they use the bone-path `skeleton_height` in
+`methods/dmp/kinematics.py`.

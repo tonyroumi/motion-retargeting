@@ -1,11 +1,10 @@
 """
-Training helpers: moving batches to a device and iterating several DataLoaders in lockstep.
+Training helpers: moving batches to a device.
 """
 
-from typing import Any, Dict, Iterator
+from typing import Any
 
 import torch
-from torch.utils.data import DataLoader
 
 
 def move_to_device(item: Any, device: torch.device) -> Any:
@@ -45,20 +44,3 @@ def move_to_device(item: Any, device: torch.device) -> Any:
 
     return item
 
-
-class ZippedLoaders:
-    """
-    Wraps {name: DataLoader} and yields {name: batch} dicts. Like `zip`, an
-    epoch ends when the shortest loader is exhausted.
-    """
-
-    def __init__(self, loaders: Dict[str, DataLoader]):
-        self.loaders = loaders
-
-    def __iter__(self) -> Iterator[Dict[str, Any]]:
-        names = list(self.loaders)
-        for batches in zip(*self.loaders.values()):
-            yield dict(zip(names, batches))
-
-    def __len__(self) -> int:
-        return min(len(loader) for loader in self.loaders.values())
