@@ -40,13 +40,15 @@ class DMPModel(nn.Module):
     def encode_offsets(self, offsets: torch.Tensor, stages: List[Stage]) -> List[torch.Tensor]:
         """
         offsets: [B, J, 3], metres -> the static features of every stage, [B, C, R, 1] each: every edge's own
-        offset (zero on the global rows), then each offset block's output.
+        offset (zero on the global rows), then each offset block's output. The root position has no offset: its
+        row is zero at every stage, so the messages it sends carry zeros in place of offset features.
 
         The motion encoder is injected stages 0 and 1 and the decoder stages 1 and 0, so the last stage, on
         the primitive graph, conditions nothing.
         """
         rows = F.pad(offsets[:, 1:], (0, 0, 0, 2))  # [B, E + 2, 3]
-        return self.offset_encoder(rows.transpose(1, 2).unsqueeze(-1), stages)
+        features = self.offset_encoder(rows.transpose(1, 2).unsqueeze(-1), stages)
+        return [F.pad(stage[:, :, :-1], (0, 0, 0, 1)) for stage in features]
 
     def encode(self, motion: torch.Tensor, stages: List[Stage], offset_features: List[torch.Tensor]) -> torch.Tensor:
         """ motion: [B, T, J + 1, 4] -> latent on the primitive graph, [B, C, R_primitive, T / 4]. """

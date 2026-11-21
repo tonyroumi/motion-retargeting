@@ -6,7 +6,8 @@ its parents (`skeleton_graph`) and hands each layer the stage it runs on as an a
 
 A graph's rows are its edges followed by two global rows, the global rotation and the global position.
 Stage 0's edges are the skeleton's own, edge e ending at joint e + 1, and each pooling operation gives the
-next stage's.
+next stage's. The global rotation is the root joint's rotation and is a joint row like the edges; the
+global position is the one special row (`ROOT_POSITION`).
 """
 
 from __future__ import annotations
@@ -19,9 +20,9 @@ import torch
 # The root joint. It is always a node of the graph, however many edges leave it.
 ROOT = 0
 
-# A row's role: a bone (edge row), the root rotation (global-rotation row) or the root position (global-position row).
-BONE, ROOT_ROTATION, ROOT_POSITION = 0, 1, 2
-NUM_ROLES = 3
+# A row's role: a joint (an edge row or the root rotation) or the root position (the global-position row).
+JOINT, ROOT_POSITION = 0, 1
+NUM_ROLES = 2
 
 
 def edge_list(parents: Sequence[int]) -> List[List[int]]:
@@ -76,23 +77,29 @@ def pooled_edges(edges: Sequence[Sequence[int]], groups: Sequence[Sequence[int]]
 
 def adjacency(edges: Sequence[Sequence[int]]) -> List[List[int]]:
     """
-    Every row's neighbors on the graph of `edges`, the row itself left out:
-      - an edge row: the edge rows sharing a joint with it, then the global rotation and the global position
-      - a global row: every edge row, then the other global row
+    Every row's neighbors on the graph of `edges`, the row itself left out. The root rotation is a joint row at
+    the root joint, so the joint rows (the edges and the root rotation) are neighbors when they share a joint:
+      - an edge row: the edge rows sharing a joint with it, the root rotation if it leaves the root, then the
+        root position
+      - the root rotation: the edge rows leaving the root, then the root position
+      - the root position: the end effectors, the edge rows ending at a leaf
 
-    Every edge reads both global rows, and both global rows read every edge and each other, so the root's
-    rotation and position are aggregated from the whole body.
+    Every joint row reads the root position, and the root position reads only the end effectors.
     """
     num_edges = len(edges)
-    global_rotation, global_position = num_edges, num_edges + 1
+    root_rotation, root_position = num_edges, num_edges + 1
     edge_rows = list(range(num_edges))
+    parents = {int(edge[0]) for edge in edges}
 
     neighbors = [
         [other for other in edge_rows if other != row and set(edges[row]) & set(edges[other])]
-        + [global_rotation, global_position]
+        + ([root_rotation] if ROOT in edges[row] else [])
+        + [root_position]
         for row in edge_rows
     ]
-    return neighbors + [edge_rows + [global_position], edge_rows + [global_rotation]]
+    leaving_root = [row for row in edge_rows if ROOT in edges[row]]
+    end_effectors = [row for row in edge_rows if int(edges[row][1]) not in parents]
+    return neighbors + [leaving_root + [root_position], end_effectors]
 
 
 def primitive_graph(edges: Sequence[Sequence[int]]) -> List[List[int]]:
@@ -105,9 +112,9 @@ def primitive_graph(edges: Sequence[Sequence[int]]) -> List[List[int]]:
 
 
 def row_roles(num_rows: int, device: Optional[torch.device] = None) -> torch.Tensor:
-    """ [num_rows]: every row's role. Every stage's rows are its edges, then the two global rows. """
-    roles = torch.full((num_rows,), BONE, dtype=torch.long, device=device)
-    roles[-2:] = torch.tensor([ROOT_ROTATION, ROOT_POSITION], device=device)
+    """ [num_rows]: every row's role. Every stage's rows are its edges and the root rotation, then the root position. """
+    roles = torch.full((num_rows,), JOINT, dtype=torch.long, device=device)
+    roles[-1] = ROOT_POSITION
     return roles
 
 

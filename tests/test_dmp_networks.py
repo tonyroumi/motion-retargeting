@@ -84,11 +84,11 @@ class TestSharedModules:
             x, offset = torch.randn(BATCH_SIZE, 4, rows, WINDOW), torch.randn(BATCH_SIZE, 3, rows, 1)
             assert layer(x, neighbors, offset).shape == (BATCH_SIZE, 8, rows, WINDOW // 2)
 
-        # Its weights are sized by channels alone: messages from [h_i, role_i, h_j, o_j, role_j], 8 wide, then 15
-        # frames, with one 8-wide embedding per role.
-        assert layer.roles.weight.shape == (3, 8)
+        # Its weights are sized by channels alone: messages from [h_i, role_i, h_j, o_j, role_j], 8 wide, with one
+        # 8-wide embedding per role, then 15 frames of [h_i, mean message].
+        assert layer.roles.weight.shape == (2, 8)
         assert layer.receiver.weight.shape == (8, 12, 1, 1) and layer.sender.weight.shape == (8, 15, 1, 1)
-        assert layer.conv.weight is weight and weight.shape == (8, 8, 1, 15)
+        assert layer.conv.weight is weight and weight.shape == (8, 4 + 8, 1, 15)
         assert list(layer.buffers()) == []
 
     def test_one_instance_of_each_network_runs_both_skeletons(self):
@@ -159,20 +159,20 @@ class TestMessageAggregation:
         before = layer(x, neighbor_weights(neighbors))
 
         # Edge 3 now also receives from edge 9, two edges further along the leg.
-        assert neighbors[3] == [0, 6, 21, 22]
-        neighbors[3] = [0, 6, 9, 21, 22]
+        assert neighbors[3] == [0, 6, 22]
+        neighbors[3] = [0, 6, 9, 22]
         after = layer(x, neighbor_weights(neighbors))
 
         # The same input through the same weights: only the row whose neighbors changed differs.
         assert changed_rows(before, after) == [3]
 
     @pytest.mark.parametrize("row, readers", [
-        (9, [6, 9, 21, 22]),                 # Edge 9 (7 -> 10) shares joint 7 with edge 6 only
-        (8, [5, 8, 11, 12, 13, 21, 22]),     # The spine's last edge (6 -> 9), and the edges leaving joint 9
-        (21, list(range(23))),               # The global rotation
-        (22, list(range(23))),               # The global position
+        (9, [6, 9, 22]),                     # Edge 9 (7 -> 10) shares joint 7 with edge 6, and ends a leg
+        (8, [5, 8, 11, 12, 13]),             # The spine's last edge (6 -> 9), and the edges leaving joint 9
+        (21, [0, 1, 2, 21]),                 # The root rotation: the edges leaving the root
+        (22, list(range(23))),               # The root position: every joint row
     ])
-    def test_a_row_is_read_by_itself_its_neighbors_and_the_global_rows(self, row, readers):
+    def test_a_row_is_read_by_itself_and_its_neighbors(self, row, readers):
         torch.manual_seed(0)
         layer = MessageAggregation(in_channels=4, out_channels=8, kernel_size=15)
         neighbors = skeleton_graph(AMASS_PARENTS).stages[0].neighbors
@@ -183,32 +183,29 @@ class TestMessageAggregation:
 
         assert changed_rows(layer(x, neighbors), layer(moved, neighbors)) == readers
 
-    def test_each_row_is_its_self_term_plus_the_mean_of_its_mlp_messages_then_the_convolution(self):
+    def test_each_row_is_the_convolution_of_its_features_and_the_mean_of_its_mlp_messages(self):
         torch.manual_seed(0)
         layer = MessageAggregation(in_channels=3, out_channels=5, offset_channels=2, kernel_size=3)
-        # Row 3 has no neighbors: only its self term.
+        # Row 3 has no neighbors: a zero mean message.
         neighbors = [[1, 2], [0], [0, 1], []]
         x, offset = torch.randn(2, 3, 4, 6), torch.randn(2, 2, 4, 1)
 
-        # The MLP on the concatenated [h_i, role_i, h_j, o_j, role_j], one message at a time. Rows 0 and 1 are
-        # bones, rows 2 and 3 the root rotation and the root position.
+        # The MLP on the concatenated [h_i, role_i, h_j, o_j, role_j], one message at a time. Rows 0 to 2 are
+        # joints, row 3 the root position.
         first = torch.cat([layer.receiver.weight, layer.sender.weight], dim=1)[:, :, 0, 0]
-        role = layer.roles.weight[[0, 0, 1, 2]][None, :, :, None].expand(2, -1, -1, 6)  # [B, R, E, T]
+        role = layer.roles.weight[[0, 0, 0, 1]][None, :, :, None].expand(2, -1, -1, 6)  # [B, R, E, T]
 
         def message(i, j):
             pair = torch.cat([x[:, :, i], role[:, i], x[:, :, j], offset[:, :, j].expand(-1, -1, 6), role[:, j]], dim=1)
             hidden = nn.functional.leaky_relu(torch.einsum("hc,bct->bht", first, pair) + layer.receiver.bias[:, None], 0.2)
             return torch.einsum("oh,bht->bot", layer.message.weight[:, :, 0, 0], hidden) + layer.message.bias[:, None]
 
-        def self_term(i):
-            own = torch.cat([x[:, :, i], offset[:, :, i].expand(-1, -1, 6), role[:, i]], dim=1)
-            return torch.einsum("hc,bct->bht", layer.self_term.weight[:, :, 0, 0], own) + layer.self_term.bias[:, None]
-
-        updated = torch.stack([
-            self_term(i) + (torch.stack([message(i, j) for j in rows]).mean(dim=0) if rows else 0.0)
+        mean = torch.stack([
+            torch.stack([message(i, j) for j in rows]).mean(dim=0) if rows else torch.zeros(2, 5, 6)
             for i, rows in enumerate(neighbors)
         ], dim=2)
-        expected = layer.conv(updated)
+        # The skip connection: the row's own features, unchanged, next to its mean message.
+        expected = layer.conv(torch.cat([x, mean], dim=1))
 
         assert torch.allclose(layer(x, neighbor_weights(neighbors), offset), expected, atol=1e-5)
 

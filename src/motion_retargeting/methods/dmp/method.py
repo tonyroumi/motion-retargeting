@@ -21,11 +21,12 @@ from .graph import skeleton_graph
 from .kinematics import end_effectors, skeleton_height, world_positions
 from .model import DMPModel
 
-# The networks' architecture, recorded in checkpoints: "message-passing-roles-self" is MessageAggregation with role
-# embeddings and a separate self term, and weighted pooling. "message-passing-roles" had the self message in the
-# neighbor mean, and "message-passing" had no roles either; checkpoints without any were saved with the earlier
-# neighbor-averaging aggregation.
-ARCHITECTURE = "message-passing-roles-self"
+# The networks' architecture, recorded in checkpoints: "root-graph" is MessageAggregation with a skip connection on
+# the graph where the root rotation is a joint row and the root position reads the end effectors (graph.adjacency).
+# Earlier ones: "message-passing-roles-self" (global rows reading every edge, a W_self self term),
+# "message-passing-roles" and "message-passing"; checkpoints without any were saved with the neighbor-averaging
+# aggregation.
+ARCHITECTURE = "root-graph"
 
 
 @dataclass

@@ -169,19 +169,23 @@ class TestPoolingGroups:
 class TestNeighbors:
     @pytest.mark.parametrize("name", SKELETONS)
     @pytest.mark.parametrize("stage", [0, 1])
-    def test_an_edges_neighbors_share_a_joint_with_it_and_the_global_rows_read_every_edge(self, name, stage):
+    def test_joint_rows_neighbor_by_shared_joints_and_the_root_position_reads_the_end_effectors(self, name, stage):
         edges, _ = stage_groups(SKELETONS[name])[stage]
         neighbors = adjacency(edges)
         num_edges = len(edges)
+        root_rotation, root_position = num_edges, num_edges + 1
+        leaving_root = [row for row, edge in enumerate(edges) if 0 in edge]
 
         assert len(neighbors) == num_edges + 2
         for row, edge in enumerate(edges):
-            assert neighbors[row][:-2] == [
+            assert neighbors[row] == [
                 other for other in range(num_edges) if other != row and set(edge) & set(edges[other])
-            ]
-            assert neighbors[row][-2:] == [num_edges, num_edges + 1]
-        assert neighbors[num_edges] == list(range(num_edges)) + [num_edges + 1]
-        assert neighbors[num_edges + 1] == list(range(num_edges)) + [num_edges]
+            ] + ([root_rotation] if row in leaving_root else []) + [root_position]
+        # The root rotation is the root joint's row; the root position reads the edges ending at a leaf.
+        assert neighbors[root_rotation] == leaving_root + [root_position]
+        assert neighbors[root_position] == [
+            row for row, edge in enumerate(edges) if edge[1] not in {parent for parent, _ in edges}
+        ]
 
     @pytest.mark.parametrize("name", SKELETONS)
     def test_every_row_of_every_stage_averages_its_neighbors_but_not_itself(self, name):
@@ -190,21 +194,23 @@ class TestNeighbors:
             assert stage.neighbors.shape == (num_rows, num_rows)
             assert torch.allclose(stage.neighbors.sum(dim=1), torch.ones(num_rows))
             assert (stage.neighbors.diagonal() == 0).all()
-            # Every row reads both global rows, and they read every row, each besides itself.
-            off_diagonal = 1 - torch.eye(num_rows)
-            assert ((stage.neighbors > 0) == (off_diagonal > 0))[:, -2:].all()
-            assert ((stage.neighbors > 0) == (off_diagonal > 0))[-2:].all()
+            # Every joint row reads the root position; the root position reads the five end effectors.
+            assert (stage.neighbors[:-1, -1] > 0).all()
+            assert (stage.neighbors[-1] > 0).sum() == 5
 
     def test_neighbors_follow_shared_joints_rather_than_the_pooling_groups(self):
         (edges, _), (pooled, _) = stage_groups(AMASS_PARENTS)
 
         # Edge 3 (1 -> 4) is pooled with edge 0 (0 -> 1) but also shares joint 4 with edge 6 (4 -> 7).
-        assert adjacency(edges)[3] == [0, 6, 21, 22]
-        # Edge 0 leaves the root with edges 1 and 2.
+        assert adjacency(edges)[3] == [0, 6, 22]
+        # Edge 0 leaves the root with edges 1 and 2, and the root rotation is the root's row.
         assert adjacency(edges)[0] == [1, 2, 3, 21, 22]
+        assert adjacency(edges)[21] == [0, 1, 2, 22]
+        # Feet, head and hands.
+        assert adjacency(edges)[22] == [9, 10, 14, 19, 20]
 
         # After the first pool the left leg is rows 0 (0 -> 4) and 1 (4 -> 10).
-        assert adjacency(pooled)[1] == [0, 11, 12]
+        assert adjacency(pooled)[1] == [0, 12]
 
     def test_weights_average_each_rows_neighbors_and_leave_a_row_without_any_at_zero(self):
         weights = neighbor_weights([[1, 2], [0], [0, 1, 3], []])

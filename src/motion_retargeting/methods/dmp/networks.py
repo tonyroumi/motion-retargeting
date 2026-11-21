@@ -46,14 +46,15 @@ class MessageAggregation(nn.Module):
 
         m_ij = MLP([h_i, role_i, h_j, o_j, role_j])
 
-    with o_j row j's offset features (none in the offset encoder) and role_i, role_j the learned embeddings of
-    the receiver's and the sender's roles (`graph.row_roles`: bone, root rotation or root position). Its own
-    features enter through a separate linear self term, so its new features are
+    with o_j row j's offset features (none in the offset encoder; zero on the root position) and role_i, role_j
+    the learned embeddings of the receiver's and the sender's roles (`graph.row_roles`: joint or root
+    position). A skip connection carries the row's own features unchanged past the messages, concatenated
+    with their mean, and the convolution over time reads both:
 
-        h_i' = W_self [h_i, o_i, role_i] + mean_j m_ij
+        h_i' = conv([h_i, mean_j m_ij])
 
-    (the self term alone for a row without neighbors). The MLP (two layers, LeakyReLU between), W_self, the
-    role embedding and the convolution are this block's own, shared by all rows.
+    (a zero mean for a row without neighbors). There is no learned per-row self map. The MLP (two layers,
+    LeakyReLU between), the role embedding and the convolution are this block's own, shared by all rows.
 
     The MLP's first layer is applied as one linear map of [h_i, role_i] plus one of [h_j, o_j, role_j], each
     computed per row before the pairs are gathered, and its second layer, being linear, after the mean: the
@@ -86,10 +87,9 @@ class MessageAggregation(nn.Module):
         )
         self.activation = nn.LeakyReLU(negative_slope=0.2)
         self.message = nn.Conv2d(hidden_channels, hidden_channels, kernel_size=1)
-        # W_self, on [h_i, o_i, role_i]: the same per-row input as the sender's map.
-        self.self_term = nn.Conv2d(in_channels + offset_channels + role_channels, hidden_channels, kernel_size=1)
+        # On [h_i, mean_j m_ij]: the skip connection and the messages.
         self.conv = nn.Conv2d(
-            hidden_channels,
+            in_channels + hidden_channels,
             out_channels,
             kernel_size=(1, kernel_size),
             stride=(1, stride),
@@ -105,15 +105,15 @@ class MessageAggregation(nn.Module):
         """
         batch, _, rows, frames = x.shape
         role = self.roles(row_roles(rows, x.device)).T[None, :, :, None].expand(batch, -1, -1, frames)  # [B, E, R, T]
-        own = torch.cat([inject(x, offset), role], dim=1)  # [h_i, o_i, role_i] of every row
+        sending = torch.cat([inject(x, offset), role], dim=1)  # [h_j, o_j, role_j] of every row
 
         receivers, senders = neighbors.nonzero(as_tuple=True)  # [P] each, one entry per message
-        hidden = self.receiver(torch.cat([x, role], dim=1))[:, :, receivers] + self.sender(own)[:, :, senders]
+        hidden = self.receiver(torch.cat([x, role], dim=1))[:, :, receivers] + self.sender(sending)[:, :, senders]
         weighted = self.activation(hidden) * neighbors[receivers, senders][:, None]
         mean = weighted.new_zeros(batch, weighted.shape[1], rows, frames).index_add(2, receivers, weighted)
         # A row without neighbors has no mean message (its zero sum would otherwise pick up the second layer's bias).
         has_neighbors = (neighbors.sum(dim=1) > 0).to(x.dtype)[:, None]  # [R, 1]
-        return self.conv(self.self_term(own) + self.message(mean) * has_neighbors)
+        return self.conv(torch.cat([x, self.message(mean) * has_neighbors], dim=1))
 
 
 class GroupPool(nn.Module):
