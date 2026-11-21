@@ -16,7 +16,7 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
-from .graph import Stage
+from .graph import NUM_ROLES, Stage, row_roles
 
 # Hidden width of the pooling scorer, `GroupPool`.
 SCORER_CHANNELS = 16
@@ -30,6 +30,7 @@ class BlockConfig:
     kernel_size: int = 1      # 1: static; larger (odd): convolutional over time
     time_scale: int = 1       # Encoder blocks downsample time by it, decoder blocks upsample by it
     hidden_channels: Optional[int] = None  # Width of the message MLP and of its messages (None: out_channels)
+    role_channels: int = 8    # Width of the learned role embedding (bone, root rotation, root position)
 
 
 @dataclass
@@ -43,17 +44,20 @@ class MessageAggregation(nn.Module):
     Message passing over a graph's rows, then one convolution over time. Per frame, every row i receives a
     message from each of its neighbors j and from itself,
 
-        m_ij = MLP([h_i, h_j, o_j])
+        m_ij = MLP([h_i, role_i, h_j, o_j, role_j])
 
-    with o_j row j's offset features (none in the offset encoder), and its new features are the mean of
-    those messages. The MLP (two layers, LeakyReLU between) and the convolution are shared by all rows.
+    with o_j row j's offset features (none in the offset encoder) and role_i, role_j the learned embeddings of
+    the receiver's and the sender's roles (`graph.row_roles`: bone, root rotation or root position), and its
+    new features are the mean of those messages. The MLP (two layers, LeakyReLU between), the role embedding
+    and the convolution are this block's own, shared by all rows.
 
-    The MLP's first layer is applied as one linear map of h_i plus one of [h_j, o_j], each computed per row
-    before the pairs are gathered, and its second layer, being linear, after the mean: the same function as
-    on the concatenated pairs, without the pairs' inputs or messages ever held at full width.
+    The MLP's first layer is applied as one linear map of [h_i, role_i] plus one of [h_j, o_j, role_j], each
+    computed per row before the pairs are gathered, and its second layer, being linear, after the mean: the
+    same function as on the concatenated pairs, without the pairs' inputs or messages ever held at full width.
 
-    The neighbors are an argument of `forward` and nothing about a graph is kept here. The weights are sized
-    by channels alone, so the rows and their neighbors may differ from one call to the next.
+    The neighbors are an argument of `forward` and the roles follow from the row count, so nothing about a
+    graph is kept here. The weights are sized by channels alone, so the rows and their neighbors may differ
+    from one call to the next.
     """
 
     def __init__(
@@ -64,13 +68,18 @@ class MessageAggregation(nn.Module):
         hidden_channels: Optional[int] = None,
         kernel_size: int = 1,
         stride: int = 1,
+        role_channels: int = 8,
     ):
         super().__init__()
 
         hidden_channels = hidden_channels or out_channels
-        # The MLP's first layer, on [h_i, h_j, o_j]: the receiver's part (with the bias), then the sender's.
-        self.receiver = nn.Conv2d(in_channels, hidden_channels, kernel_size=1)
-        self.sender = nn.Conv2d(in_channels + offset_channels, hidden_channels, kernel_size=1, bias=False)
+        self.roles = nn.Embedding(NUM_ROLES, role_channels)
+        # The MLP's first layer, on [h_i, role_i, h_j, o_j, role_j]: the receiver's part (with the bias), then
+        # the sender's.
+        self.receiver = nn.Conv2d(in_channels + role_channels, hidden_channels, kernel_size=1)
+        self.sender = nn.Conv2d(
+            in_channels + offset_channels + role_channels, hidden_channels, kernel_size=1, bias=False
+        )
         self.activation = nn.LeakyReLU(negative_slope=0.2)
         self.message = nn.Conv2d(hidden_channels, hidden_channels, kernel_size=1)
         self.conv = nn.Conv2d(
@@ -88,8 +97,14 @@ class MessageAggregation(nn.Module):
         neighbors: [R, R], row i averaging its neighbors and itself (`graph.neighbor_weights`)
         offset:    [B, C_offset, R, 1], every row's static offset features, or None
         """
+        batch, _, rows, frames = x.shape
+        role = self.roles(row_roles(rows, x.device)).T[None, :, :, None].expand(batch, -1, -1, frames)  # [B, E, R, T]
+
         receivers, senders = neighbors.nonzero(as_tuple=True)  # [P] each, one entry per message
-        hidden = self.receiver(x)[:, :, receivers] + self.sender(inject(x, offset))[:, :, senders]
+        hidden = (
+            self.receiver(torch.cat([x, role], dim=1))[:, :, receivers]
+            + self.sender(torch.cat([inject(x, offset), role], dim=1))[:, :, senders]
+        )
         weighted = self.activation(hidden) * neighbors[receivers, senders][:, None]
         mean = weighted.new_zeros(*x.shape[:1], weighted.shape[1], *x.shape[2:]).index_add(2, receivers, weighted)
         return self.conv(self.message(mean))
@@ -152,11 +167,12 @@ class EncoderBlock(nn.Module):
         kernel_size: int = 1,
         time_scale: int = 1,
         hidden_channels: Optional[int] = None,
+        role_channels: int = 8,
     ):
         super().__init__()
 
         self.aggregation = MessageAggregation(
-            in_channels, out_channels, offset_channels, hidden_channels, kernel_size, stride=time_scale
+            in_channels, out_channels, offset_channels, hidden_channels, kernel_size, time_scale, role_channels
         )
         self.pool = GroupPool(out_channels, offset_channels)
         self.activation = nn.LeakyReLU(negative_slope=0.2)
@@ -210,13 +226,16 @@ class DecoderBlock(nn.Module):
         kernel_size: int = 1,
         time_scale: int = 1,
         hidden_channels: Optional[int] = None,
+        role_channels: int = 8,
         activation: bool = True,
     ):
         super().__init__()
 
         self.upsample = nn.Upsample(scale_factor=(1, time_scale), mode="bilinear", align_corners=False)
         self.unpool = GroupUnpool()
-        self.aggregation = MessageAggregation(in_channels, out_channels, offset_channels, hidden_channels, kernel_size)
+        self.aggregation = MessageAggregation(
+            in_channels, out_channels, offset_channels, hidden_channels, kernel_size, role_channels=role_channels
+        )
         self.activation = nn.LeakyReLU(negative_slope=0.2) if activation else nn.Identity()
 
     def forward(self, x: torch.Tensor, stage: Stage, offset: Optional[torch.Tensor] = None) -> torch.Tensor:

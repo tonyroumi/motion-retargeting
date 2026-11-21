@@ -21,9 +21,10 @@ from .graph import skeleton_graph
 from .kinematics import end_effectors, skeleton_height, world_positions
 from .model import DMPModel
 
-# The networks' architecture, recorded in checkpoints: "message-passing" is MessageAggregation with weighted
-# pooling. Checkpoints without it were saved with the earlier neighbor-averaging aggregation.
-ARCHITECTURE = "message-passing"
+# The networks' architecture, recorded in checkpoints: "message-passing-roles" is MessageAggregation with role
+# embeddings and weighted pooling. "message-passing" was the same without roles; checkpoints without any were
+# saved with the earlier neighbor-averaging aggregation.
+ARCHITECTURE = "message-passing-roles"
 
 
 @dataclass
@@ -439,8 +440,9 @@ class DMPMethod(RetargetingMethod):
             )
         if saved.get("architecture") != ARCHITECTURE:
             raise ValueError(
-                incompatible + "it was saved with an earlier network architecture (the neighbor-averaging aggregation "
-                "with plain-mean pooling, before MLP message passing and weighted pooling); retrain it"
+                incompatible + "it was saved with an earlier network architecture "
+                f"({saved.get('architecture', 'the neighbor-averaging aggregation with plain-mean pooling')!r}, "
+                f"not {ARCHITECTURE!r}); retrain it"
             )
 
         current = self.checkpoint_metadata()["skeletons"]

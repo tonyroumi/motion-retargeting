@@ -549,7 +549,8 @@ class TestModel:
         assert shapes(one) == shapes(two)
         # Only the discriminator's input is as wide as the largest skeleton, and nothing is per skeleton.
         assert (one.discriminator.max_joints, two.discriminator.max_joints) == (22, 24)
-        assert not any(isinstance(module, nn.Embedding) for module in two.modules())
+        # The only embeddings are the aggregations' role embeddings, one row per role.
+        assert all(module.num_embeddings == 3 for module in two.modules() if isinstance(module, nn.Embedding))
 
     @pytest.mark.parametrize("skeleton", [0, 1])
     def test_every_sample_is_retargeted_onto_a_bank_of_the_domain(self, skeleton):

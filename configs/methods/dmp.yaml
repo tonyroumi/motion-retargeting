@@ -26,7 +26,8 @@ method:
 
   model:
     # Each block's message-passing aggregation, in channels per graph row. A block may also set hidden_channels,
-    # the width of its message MLP (default: out_channels). Pooling and activations are fixed by the
+    # the width of its message MLP (default: out_channels), and role_channels, the width of its learned
+    # bone / root rotation / root position embedding (default: 8). Pooling and activations are fixed by the
     # architecture: every encoder block pools, and the decoder's final block has no activation.
     offset_encoder:
       block1:

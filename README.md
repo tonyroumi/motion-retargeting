@@ -27,10 +27,12 @@ lives.
 A graph's rows are its edges (bones) and two global rows, the global rotation and the global position. An edge's
 neighbors are the edges sharing a joint with it and both global rows; each global row's neighbors are every edge and
 the other global row, so the root reads the whole body. Every block aggregates by message passing: on every frame each
-row i receives `MLP([h_i, h_j, o_j])` from each neighbor j and from itself, `o_j` being j's offset features at that
-stage (the raw bone offset at the skeleton's own graph, the offset encoder's features after its first pool; none in
-the offset encoder itself), and takes their mean, then one convolution over time. Each block has its own two-layer
-MLP (`hidden_channels` wide, `out_channels` by default) and convolution, shared by all rows and skeletons. An encoder
+row i receives `MLP([h_i, role_i, h_j, o_j, role_j])` from each neighbor j and from itself, `o_j` being j's offset
+features at that stage (the raw bone offset at the skeleton's own graph, the offset encoder's features after its first
+pool; none in the offset encoder itself) and `role_i`, `role_j` learned embeddings of the receiver's and the sender's
+role (bone, root rotation or root position; `role_channels` wide, 8 by default), and takes their mean, then one
+convolution over time. Each block has its own two-layer MLP (`hidden_channels` wide, `out_channels` by default), role
+embedding and convolution, shared by all rows and skeletons. An encoder
 block aggregates, pools and activates. Pooling is a learned weighted average of each group: a small scorer reads every
 row's `[h_i, o_i]`, its scores averaged over the window and softmaxed within the group, and starts as the plain mean.
 A decoder block upsamples, unpools by copying, then aggregates with the target skeleton's offsets (no activation after
@@ -87,7 +89,8 @@ diagnostics, none of which is paired retarget accuracy: there is no paired groun
 
 Checkpoints record each skeleton topology with its banks' offsets and normalization statistics. Loading refuses a
 checkpoint whose topologies, banks or statistics differ, and DMP checkpoints saved with separate dataset groups, before
-the single motion domain, or with the earlier neighbor-averaging aggregation, before message passing, do not load.
+the single motion domain, or with an earlier network architecture (the neighbor-averaging aggregation, or message
+passing without role embeddings), do not load.
 
 To train on the PAN authors' datasets (Mixamo, LAFAN1 and the dog), see [docs/author_datasets.md](docs/author_datasets.md).
 

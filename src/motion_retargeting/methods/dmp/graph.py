@@ -19,6 +19,10 @@ import torch
 # The root joint. It is always a node of the graph, however many edges leave it.
 ROOT = 0
 
+# A row's role: a bone (edge row), the root rotation (global-rotation row) or the root position (global-position row).
+BONE, ROOT_ROTATION, ROOT_POSITION = 0, 1, 2
+NUM_ROLES = 3
+
 
 def edge_list(parents: Sequence[int]) -> List[List[int]]:
     """ One (parent, child) edge per non-root joint, in child order. """
@@ -98,6 +102,13 @@ def primitive_graph(edges: Sequence[Sequence[int]]) -> List[List[int]]:
     """
     ids: Dict[int, int] = {}
     return [[ids.setdefault(int(joint), len(ids)) for joint in edge] for edge in edges]
+
+
+def row_roles(num_rows: int, device: Optional[torch.device] = None) -> torch.Tensor:
+    """ [num_rows]: every row's role. Every stage's rows are its edges, then the two global rows. """
+    roles = torch.full((num_rows,), BONE, dtype=torch.long, device=device)
+    roles[-2:] = torch.tensor([ROOT_ROTATION, ROOT_POSITION], device=device)
+    return roles
 
 
 def averaging_weights(sets: Sequence[Sequence[int]], num_columns: int) -> torch.Tensor:

@@ -84,8 +84,10 @@ class TestSharedModules:
             x, offset = torch.randn(BATCH_SIZE, 4, rows, WINDOW), torch.randn(BATCH_SIZE, 3, rows, 1)
             assert layer(x, neighbors, offset).shape == (BATCH_SIZE, 8, rows, WINDOW // 2)
 
-        # Its weights are sized by channels alone: messages from [h_i, h_j, o_j], 8 wide, then 15 frames.
-        assert layer.receiver.weight.shape == (8, 4, 1, 1) and layer.sender.weight.shape == (8, 7, 1, 1)
+        # Its weights are sized by channels alone: messages from [h_i, role_i, h_j, o_j, role_j], 8 wide, then 15
+        # frames, with one 8-wide embedding per role.
+        assert layer.roles.weight.shape == (3, 8)
+        assert layer.receiver.weight.shape == (8, 12, 1, 1) and layer.sender.weight.shape == (8, 15, 1, 1)
         assert layer.conv.weight is weight and weight.shape == (8, 8, 1, 15)
         assert list(layer.buffers()) == []
 
@@ -187,11 +189,13 @@ class TestMessageAggregation:
         neighbors = [[1, 2], [0], [0, 1, 3], [2]]
         x, offset = torch.randn(2, 3, 4, 6), torch.randn(2, 2, 4, 1)
 
-        # The MLP on the concatenated [h_i, h_j, o_j], one message at a time.
+        # The MLP on the concatenated [h_i, role_i, h_j, o_j, role_j], one message at a time. Rows 0 and 1 are
+        # bones, rows 2 and 3 the root rotation and the root position.
         first = torch.cat([layer.receiver.weight, layer.sender.weight], dim=1)[:, :, 0, 0]
+        role = layer.roles.weight[[0, 0, 1, 2]][None, :, :, None].expand(2, -1, -1, 6)  # [B, R, E, T]
 
         def message(i, j):
-            pair = torch.cat([x[:, :, i], x[:, :, j], offset[:, :, j].expand(-1, -1, 6)], dim=1)  # [B, 8, T]
+            pair = torch.cat([x[:, :, i], role[:, i], x[:, :, j], offset[:, :, j].expand(-1, -1, 6), role[:, j]], dim=1)
             hidden = nn.functional.leaky_relu(torch.einsum("hc,bct->bht", first, pair) + layer.receiver.bias[:, None], 0.2)
             return torch.einsum("oh,bht->bot", layer.message.weight[:, :, 0, 0], hidden) + layer.message.bias[:, None]
 
