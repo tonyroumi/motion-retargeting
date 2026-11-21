@@ -16,7 +16,10 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
-from .graph import NEIGHBOR_SETS, Stage
+from .graph import Stage
+
+# Hidden width of the pooling scorer, `GroupPool`.
+SCORER_CHANNELS = 16
 
 
 @dataclass
@@ -26,6 +29,7 @@ class BlockConfig:
     offset_channels: int = 0  # Channels of the encoded offsets injected into the block (0: none)
     kernel_size: int = 1      # 1: static; larger (odd): convolutional over time
     time_scale: int = 1       # Encoder blocks downsample time by it, decoder blocks upsample by it
+    hidden_channels: Optional[int] = None  # Width of the message MLP and of its messages (None: out_channels)
 
 
 @dataclass
@@ -34,21 +38,43 @@ class PatchDiscriminatorConfig:
     kernel_size: int = 15
 
 
-class NeighborAggregation(nn.Module):
+class MessageAggregation(nn.Module):
     """
-    Combines the features of each row's neighbor sets into one vector for that row: every set is averaged,
-    whatever its size, and the averages are concatenated. One convolution over time, shared by all rows,
-    then maps that vector to the row's output.
+    Message passing over a graph's rows, then one convolution over time. Per frame, every row i receives a
+    message from each of its neighbors j and from itself,
 
-    The neighbor sets are an argument of `forward` and nothing about a graph is kept here. The weights are
-    sized by channels alone, so the rows and their neighbors may differ from one call to the next.
+        m_ij = MLP([h_i, h_j, o_j])
+
+    with o_j row j's offset features (none in the offset encoder), and its new features are the mean of
+    those messages. The MLP (two layers, LeakyReLU between) and the convolution are shared by all rows.
+
+    The MLP's first layer is applied as one linear map of h_i plus one of [h_j, o_j], each computed per row
+    before the pairs are gathered, and its second layer, being linear, after the mean: the same function as
+    on the concatenated pairs, without the pairs' inputs or messages ever held at full width.
+
+    The neighbors are an argument of `forward` and nothing about a graph is kept here. The weights are sized
+    by channels alone, so the rows and their neighbors may differ from one call to the next.
     """
 
-    def __init__(self, in_channels: int, out_channels: int, kernel_size: int = 1, stride: int = 1):
+    def __init__(
+        self,
+        in_channels: int,
+        out_channels: int,
+        offset_channels: int = 0,
+        hidden_channels: Optional[int] = None,
+        kernel_size: int = 1,
+        stride: int = 1,
+    ):
         super().__init__()
 
+        hidden_channels = hidden_channels or out_channels
+        # The MLP's first layer, on [h_i, h_j, o_j]: the receiver's part (with the bias), then the sender's.
+        self.receiver = nn.Conv2d(in_channels, hidden_channels, kernel_size=1)
+        self.sender = nn.Conv2d(in_channels + offset_channels, hidden_channels, kernel_size=1, bias=False)
+        self.activation = nn.LeakyReLU(negative_slope=0.2)
+        self.message = nn.Conv2d(hidden_channels, hidden_channels, kernel_size=1)
         self.conv = nn.Conv2d(
-            len(NEIGHBOR_SETS) * in_channels,
+            hidden_channels,
             out_channels,
             kernel_size=(1, kernel_size),
             stride=(1, stride),
@@ -56,21 +82,45 @@ class NeighborAggregation(nn.Module):
             padding_mode="reflect",
         )
 
-    def forward(self, x: torch.Tensor, neighbors: torch.Tensor) -> torch.Tensor:
+    def forward(self, x: torch.Tensor, neighbors: torch.Tensor, offset: Optional[torch.Tensor] = None) -> torch.Tensor:
         """
         x:         [B, C, R, T]
-        neighbors: [S, R, R], entry [s, r] holding the averaging weights of set s of row r
+        neighbors: [R, R], row i averaging its neighbors and itself (`graph.neighbor_weights`)
+        offset:    [B, C_offset, R, 1], every row's static offset features, or None
         """
-        combined = torch.einsum("srn,bcnt->bscrt", neighbors, x)
-        return self.conv(combined.flatten(1, 2))
+        receivers, senders = neighbors.nonzero(as_tuple=True)  # [P] each, one entry per message
+        hidden = self.receiver(x)[:, :, receivers] + self.sender(inject(x, offset))[:, :, senders]
+        weighted = self.activation(hidden) * neighbors[receivers, senders][:, None]
+        mean = weighted.new_zeros(*x.shape[:1], weighted.shape[1], *x.shape[2:]).index_add(2, receivers, weighted)
+        return self.conv(self.message(mean))
 
 
 class GroupPool(nn.Module):
-    """ Averages the rows of each pooling group into one row. The groups are an argument of `forward`. """
+    """
+    Merges the rows of each pooling group into one row by a learned weighted average. A small scorer, shared
+    by all rows, reads each row's features with its offset features, [h_i, o_i], on every frame; its scores,
+    averaged over the window, are softmaxed within each group (one weight per row and window).
 
-    def forward(self, x: torch.Tensor, groups: torch.Tensor) -> torch.Tensor:
-        """ x: [B, C, R, T], groups: [R_pooled, R] -> [B, C, R_pooled, T] """
-        return torch.einsum("pr,bcrt->bcpt", groups, x)
+    The scorer's last layer starts at zero, so an untrained pool is the plain mean of every group. A global
+    row is a group of its own and is passed through. The groups are an argument of `forward`.
+    """
+
+    def __init__(self, channels: int, offset_channels: int = 0):
+        super().__init__()
+
+        self.scorer = nn.Sequential(
+            nn.Conv2d(channels + offset_channels, SCORER_CHANNELS, kernel_size=1),
+            nn.LeakyReLU(negative_slope=0.2),
+            nn.Conv2d(SCORER_CHANNELS, 1, kernel_size=1),
+        )
+        nn.init.zeros_(self.scorer[-1].weight)
+        nn.init.zeros_(self.scorer[-1].bias)
+
+    def forward(self, x: torch.Tensor, groups: torch.Tensor, offset: Optional[torch.Tensor] = None) -> torch.Tensor:
+        """ x: [B, C, R, T], groups: [R_pooled, R], offset: [B, C_offset, R, 1] or None -> [B, C, R_pooled, T] """
+        scores = self.scorer(inject(x, offset)).mean(dim=-1).squeeze(1)  # [B, R]
+        logits = scores[:, None].masked_fill(groups == 0, float("-inf"))  # [B, R_pooled, R]
+        return torch.einsum("bpr,bcrt->bcpt", logits.softmax(dim=-1), x)
 
 
 class GroupUnpool(nn.Module):
@@ -89,7 +139,10 @@ def inject(x: torch.Tensor, offset: Optional[torch.Tensor]) -> torch.Tensor:
 
 
 class EncoderBlock(nn.Module):
-    """ NeighborAggregation -> GroupPool -> LeakyReLU, on the stage passed to `forward`. """
+    """
+    MessageAggregation -> GroupPool -> LeakyReLU, on the stage passed to `forward`. The stage's offset
+    features enter both the messages and the pooling scores.
+    """
 
     def __init__(
         self,
@@ -98,16 +151,19 @@ class EncoderBlock(nn.Module):
         offset_channels: int = 0,
         kernel_size: int = 1,
         time_scale: int = 1,
+        hidden_channels: Optional[int] = None,
     ):
         super().__init__()
 
-        self.aggregation = NeighborAggregation(in_channels + offset_channels, out_channels, kernel_size, stride=time_scale)
-        self.pool = GroupPool()
+        self.aggregation = MessageAggregation(
+            in_channels, out_channels, offset_channels, hidden_channels, kernel_size, stride=time_scale
+        )
+        self.pool = GroupPool(out_channels, offset_channels)
         self.activation = nn.LeakyReLU(negative_slope=0.2)
 
     def forward(self, x: torch.Tensor, stage: Stage, offset: Optional[torch.Tensor] = None) -> torch.Tensor:
-        y = self.aggregation(inject(x, offset), stage.neighbors)
-        return self.activation(self.pool(y, stage.groups))
+        y = self.aggregation(x, stage.neighbors, offset)
+        return self.activation(self.pool(y, stage.groups, offset))
 
 
 class Encoder(nn.Module):
@@ -141,7 +197,10 @@ class Encoder(nn.Module):
 
 
 class DecoderBlock(nn.Module):
-    """ Upsample -> GroupUnpool -> NeighborAggregation -> Optional[LeakyReLU], on the stage passed to `forward`. """
+    """
+    Upsample -> GroupUnpool -> MessageAggregation -> Optional[LeakyReLU], on the stage passed to `forward`.
+    The stage's offset features (the target skeleton's) enter the messages.
+    """
 
     def __init__(
         self,
@@ -150,18 +209,19 @@ class DecoderBlock(nn.Module):
         offset_channels: int = 0,
         kernel_size: int = 1,
         time_scale: int = 1,
+        hidden_channels: Optional[int] = None,
         activation: bool = True,
     ):
         super().__init__()
 
         self.upsample = nn.Upsample(scale_factor=(1, time_scale), mode="bilinear", align_corners=False)
         self.unpool = GroupUnpool()
-        self.aggregation = NeighborAggregation(in_channels + offset_channels, out_channels, kernel_size)
+        self.aggregation = MessageAggregation(in_channels, out_channels, offset_channels, hidden_channels, kernel_size)
         self.activation = nn.LeakyReLU(negative_slope=0.2) if activation else nn.Identity()
 
     def forward(self, x: torch.Tensor, stage: Stage, offset: Optional[torch.Tensor] = None) -> torch.Tensor:
         y = self.unpool(self.upsample(x), stage.groups)
-        return self.activation(self.aggregation(inject(y, offset), stage.neighbors))
+        return self.activation(self.aggregation(y, stage.neighbors, offset))
 
 
 class Decoder(nn.Module):

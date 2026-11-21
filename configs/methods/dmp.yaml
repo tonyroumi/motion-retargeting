@@ -25,8 +25,9 @@ method:
   name: dmp
 
   model:
-    # Each block's neighbor aggregation, in channels per graph row. Pooling and activations are fixed by
-    # the architecture: every encoder block pools, and the decoder's final block has no activation.
+    # Each block's message-passing aggregation, in channels per graph row. A block may also set hidden_channels,
+    # the width of its message MLP (default: out_channels). Pooling and activations are fixed by the
+    # architecture: every encoder block pools, and the decoder's final block has no activation.
     offset_encoder:
       block1:
         in_channels: 3

@@ -954,6 +954,15 @@ class TestCheckpoints:
         with pytest.raises(ValueError, match="DMP setup: it is not a DMP checkpoint"):
             method.load_state_dict({"model": method.model.state_dict()})
 
+    def test_a_checkpoint_of_the_neighbor_averaging_architecture_is_refused(self):
+        method = make_method()
+        state = method.state_dict()
+
+        # What DMP saved before MLP message passing: the same metadata, with no architecture.
+        metadata = {name: value for name, value in state["metadata"].items() if name != "architecture"}
+        with pytest.raises(ValueError, match="DMP setup: it was saved with an earlier network architecture"):
+            method.load_state_dict({**state, "metadata": metadata})
+
 
 class TestRegistration:
     def run_train_script(self, tmp_path, monkeypatch, edit=lambda cfg: None):

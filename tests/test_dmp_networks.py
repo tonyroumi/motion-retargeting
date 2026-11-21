@@ -14,10 +14,9 @@ from torch import nn
 from motion_retargeting.methods.dmp import model
 from motion_retargeting.methods.dmp.config import DMPModelConfig
 from motion_retargeting.methods.dmp.graph import (
+    adjacency,
     edge_list,
     neighbor_weights,
-    pooling_groups,
-    pooling_neighbors,
     skeleton_graph,
 )
 from motion_retargeting.methods.dmp.model import DMPModel
@@ -25,7 +24,7 @@ from motion_retargeting.methods.dmp.networks import (
     DecoderBlock,
     GroupPool,
     GroupUnpool,
-    NeighborAggregation,
+    MessageAggregation,
     PatchDiscriminator,
 )
 
@@ -61,9 +60,9 @@ def capture_outputs(module: nn.Module) -> list:
 
 
 def capture_inputs(module: nn.Module) -> list:
-    """ The first argument of every later forward of `module`. """
+    """ The positional arguments of every later forward of `module`. """
     inputs = []
-    module.register_forward_pre_hook(lambda module, args: inputs.append(args[0].detach()))
+    module.register_forward_pre_hook(lambda module, args: inputs.append(args))
     return inputs
 
 
@@ -75,17 +74,19 @@ def changed_rows(before: torch.Tensor, after: torch.Tensor) -> list:
 class TestSharedModules:
     def test_one_aggregation_layer_takes_two_edge_counts_and_two_neighbor_sets(self):
         torch.manual_seed(0)
-        layer = NeighborAggregation(in_channels=4, out_channels=8, kernel_size=15, stride=2)
+        layer = MessageAggregation(in_channels=4, out_channels=8, offset_channels=3, kernel_size=15, stride=2)
         weight = layer.conv.weight
         amass, cmu = skeleton_graph(AMASS_PARENTS).stages[0], skeleton_graph(CMU_PARENTS).stages[0]
-        assert amass.neighbors.shape == (5, 23, 23) and cmu.neighbors.shape == (5, 25, 25)
+        assert amass.neighbors.shape == (23, 23) and cmu.neighbors.shape == (25, 25)
 
-        # 21 edges and 23 edges, each with its own neighbor sets, through the same instance.
-        assert layer(torch.randn(BATCH_SIZE, 4, 23, WINDOW), amass.neighbors).shape == (BATCH_SIZE, 8, 23, WINDOW // 2)
-        assert layer(torch.randn(BATCH_SIZE, 4, 25, WINDOW), cmu.neighbors).shape == (BATCH_SIZE, 8, 25, WINDOW // 2)
+        # 21 edges and 23 edges, each with its own neighbors, through the same instance.
+        for neighbors, rows in ((amass.neighbors, 23), (cmu.neighbors, 25)):
+            x, offset = torch.randn(BATCH_SIZE, 4, rows, WINDOW), torch.randn(BATCH_SIZE, 3, rows, 1)
+            assert layer(x, neighbors, offset).shape == (BATCH_SIZE, 8, rows, WINDOW // 2)
 
-        # Its weights are sized by channels alone: 5 neighbor sets of 4 channels in, 8 out, 15 frames.
-        assert layer.conv.weight is weight and weight.shape == (8, 20, 1, 15)
+        # Its weights are sized by channels alone: messages from [h_i, h_j, o_j], 8 wide, then 15 frames.
+        assert layer.receiver.weight.shape == (8, 4, 1, 1) and layer.sender.weight.shape == (8, 7, 1, 1)
+        assert layer.conv.weight is weight and weight.shape == (8, 8, 1, 15)
         assert list(layer.buffers()) == []
 
     def test_one_instance_of_each_network_runs_both_skeletons(self):
@@ -146,32 +147,32 @@ class TestSharedModules:
             )
 
 
-class TestNeighborAggregation:
-    def test_changing_the_passed_neighbor_set_changes_the_aggregation(self):
+class TestMessageAggregation:
+    def test_changing_the_passed_neighbors_changes_the_aggregation(self):
         torch.manual_seed(0)
-        layer = NeighborAggregation(in_channels=4, out_channels=8, kernel_size=15)
+        layer = MessageAggregation(in_channels=4, out_channels=8, kernel_size=15)
         x = torch.randn(BATCH_SIZE, 4, 23, WINDOW)
 
-        sets = pooling_neighbors(pooling_groups(edge_list(AMASS_PARENTS)))
-        before = layer(x, neighbor_weights(sets))
+        neighbors = adjacency(edge_list(AMASS_PARENTS))
+        before = layer(x, neighbor_weights(neighbors))
 
-        # Edge 3 now also aggregates edge 6, the edge after it along the leg.
-        assert sets[3] == [[0], [3], [], [21], [22]]
-        sets[3] = [[0], [3], [6], [21], [22]]
-        after = layer(x, neighbor_weights(sets))
+        # Edge 3 now also receives from edge 9, two edges further along the leg.
+        assert neighbors[3] == [0, 6, 21, 22]
+        neighbors[3] = [0, 6, 9, 21, 22]
+        after = layer(x, neighbor_weights(neighbors))
 
-        # The same input through the same weights: only the row whose set changed differs.
+        # The same input through the same weights: only the row whose neighbors changed differs.
         assert changed_rows(before, after) == [3]
 
     @pytest.mark.parametrize("row, readers", [
-        (9, [6, 9]),               # Edge 9 is pooled with edge 6
-        (8, [8]),                  # The spine's last edge is pooled alone
-        (21, list(range(23))),     # The global rotation
-        (22, list(range(23))),     # The global position
+        (9, [6, 9, 21, 22]),                 # Edge 9 (7 -> 10) shares joint 7 with edge 6 only
+        (8, [5, 8, 11, 12, 13, 21, 22]),     # The spine's last edge (6 -> 9), and the edges leaving joint 9
+        (21, list(range(23))),               # The global rotation
+        (22, list(range(23))),               # The global position
     ])
-    def test_a_row_is_read_by_the_rows_holding_it_in_their_neighbor_sets(self, row, readers):
+    def test_a_row_is_read_by_itself_its_neighbors_and_the_global_rows(self, row, readers):
         torch.manual_seed(0)
-        layer = NeighborAggregation(in_channels=4, out_channels=8, kernel_size=15)
+        layer = MessageAggregation(in_channels=4, out_channels=8, kernel_size=15)
         neighbors = skeleton_graph(AMASS_PARENTS).stages[0].neighbors
 
         x = torch.randn(BATCH_SIZE, 4, 23, WINDOW)
@@ -180,32 +181,34 @@ class TestNeighborAggregation:
 
         assert changed_rows(layer(x, neighbors), layer(moved, neighbors)) == readers
 
-    def test_each_set_is_averaged_whatever_its_size(self):
+    def test_each_row_is_the_mean_of_its_mlp_messages_then_the_convolution(self):
         torch.manual_seed(0)
-        layer = NeighborAggregation(in_channels=1, out_channels=1)
-        combined = capture_inputs(layer.conv)
+        layer = MessageAggregation(in_channels=3, out_channels=5, offset_channels=2, kernel_size=3)
+        neighbors = [[1, 2], [0], [0, 1, 3], [2]]
+        x, offset = torch.randn(2, 3, 4, 6), torch.randn(2, 2, 4, 1)
 
-        # Row r holds the value r, and row 0 has rows 1, 2 and 3 on its leaf side.
-        x = torch.arange(5.0).reshape(1, 1, 5, 1)
-        layer(x, neighbor_weights([
-            [[], [0], [1, 2, 3], [3], [4]],
-            [[0], [1], [2, 3], [3], [4]],
-            [[0, 1], [2], [3], [3], [4]],
-            [[0, 1, 2], [3], [], [3], [4]],
-            [[], [4], [], [3], [4]],
-        ]))
+        # The MLP on the concatenated [h_i, h_j, o_j], one message at a time.
+        first = torch.cat([layer.receiver.weight, layer.sender.weight], dim=1)[:, :, 0, 0]
 
-        # One vector per row: its sets' averages, in order.
-        assert combined[0][0, :, 0, 0].tolist() == [0.0, 0.0, 2.0, 3.0, 4.0]
-        assert combined[0][0, :, 3, 0].tolist() == [1.0, 3.0, 0.0, 3.0, 4.0]
+        def message(i, j):
+            pair = torch.cat([x[:, :, i], x[:, :, j], offset[:, :, j].expand(-1, -1, 6)], dim=1)  # [B, 8, T]
+            hidden = nn.functional.leaky_relu(torch.einsum("hc,bct->bht", first, pair) + layer.receiver.bias[:, None], 0.2)
+            return torch.einsum("oh,bht->bot", layer.message.weight[:, :, 0, 0], hidden) + layer.message.bias[:, None]
+
+        mean = torch.stack([
+            torch.stack([message(i, j) for j in [i, *rows]]).mean(dim=0) for i, rows in enumerate(neighbors)
+        ], dim=2)
+        expected = layer.conv(mean)
+
+        assert torch.allclose(layer(x, neighbor_weights(neighbors), offset), expected, atol=1e-5)
 
     def test_rows_pooled_together_decode_to_different_motion(self):
         torch.manual_seed(0)
         block = DecoderBlock(in_channels=8, out_channels=4, kernel_size=15, time_scale=2, activation=False)
         stage = skeleton_graph(AMASS_PARENTS).stages[0]
 
-        # Unpooling copies a row onto its whole group. With no offsets, only the neighbor sets, split around
-        # each row, tell edges 0 and 3 of one group apart.
+        # Unpooling copies a row onto its whole group. With no offsets, only their neighbors tell edges 0 and 3
+        # of one group apart.
         decoded = block(torch.randn(BATCH_SIZE, 8, 13, WINDOW // 2), stage)
         difference = decoded[:, :, 0] - decoded[:, :, 3]
 
@@ -221,12 +224,13 @@ class TestNeighborAggregation:
 
         layer = dmp.motion_encoder.block1.aggregation
         neighbors = skeleton_graph(AMASS_PARENTS).stages[0].neighbors
-        x = torch.randn(1, 7, 23, WINDOW)
+        x, offset = torch.randn(1, 4, 23, WINDOW), torch.randn(1, 3, 23, 1)
         moved = x.clone()
         moved[..., 30] += 1.0
 
-        # Output frame t reads input frames 2t - 7 to 2t + 7.
-        changed = (layer(x, neighbors) != layer(moved, neighbors)).any(dim=(0, 1, 2)).nonzero().flatten().tolist()
+        # Output frame t reads input frames 2t - 7 to 2t + 7: the messages are per frame.
+        changed = (layer(x, neighbors, offset) != layer(moved, neighbors, offset)).any(dim=(0, 1, 2))
+        changed = changed.nonzero().flatten().tolist()
         assert changed == list(range(12, 19))
 
 
@@ -246,7 +250,7 @@ class TestBlockOrder:
         # Two blocks, so exactly two pooling operations.
         assert calls == ["aggregation", "pool", "activation"] * 2
         for block in (encoder.block1, encoder.block2):
-            assert isinstance(block.aggregation, NeighborAggregation) and isinstance(block.pool, GroupPool)
+            assert isinstance(block.aggregation, MessageAggregation) and isinstance(block.pool, GroupPool)
             assert isinstance(block.activation, nn.LeakyReLU) and block.activation.negative_slope == 0.2
 
     def test_decoder_blocks_upsample_then_unpool_then_aggregate(self):
@@ -263,17 +267,27 @@ class TestBlockOrder:
 
         assert calls == ["upsample", "unpool", "aggregation", "activation"] * 2
         for block in (decoder.block1, decoder.block2):
-            assert isinstance(block.aggregation, NeighborAggregation) and isinstance(block.unpool, GroupUnpool)
+            assert isinstance(block.aggregation, MessageAggregation) and isinstance(block.unpool, GroupUnpool)
 
-    def test_pooling_averages_a_group_and_unpooling_copies_it_back(self):
+    def test_untrained_pooling_averages_a_group_and_unpooling_copies_it_back(self):
+        torch.manual_seed(0)
         stage = skeleton_graph(AMASS_PARENTS).stages[0]
-        x = torch.randn(BATCH_SIZE, 3, 23, 4)
+        x, offset = torch.randn(BATCH_SIZE, 3, 23, 4), torch.randn(BATCH_SIZE, 2, 23, 1)
 
-        pooled = GroupPool()(x, stage.groups)
+        # The scorer's last layer starts at zero: every group's plain mean.
+        pool = GroupPool(channels=3, offset_channels=2)
+        pooled = pool(x, stage.groups, offset)
         assert pooled.shape == (BATCH_SIZE, 3, 13, 4)
+        assert torch.allclose(pooled, torch.einsum("pr,bcrt->bcpt", stage.groups, x), atol=1e-6)
         # Edges 0 and 3 are the first group, and the spine's last edge 8 is alone in the sixth.
         assert torch.allclose(pooled[:, :, 0], (x[:, :, 0] + x[:, :, 3]) / 2)
         assert torch.equal(pooled[:, :, 5], x[:, :, 8])
+
+        # Trained, a group's rows are weighted, one weight per row and window, still summing to one.
+        nn.init.normal_(pool.scorer[-1].weight)
+        weighted = pool(x, stage.groups, offset)
+        assert not torch.allclose(weighted[:, :, 0], pooled[:, :, 0])
+        assert torch.equal(weighted[:, :, 5], x[:, :, 8])
 
         unpooled = GroupUnpool()(pooled, stage.groups)
         assert unpooled.shape == x.shape
@@ -285,7 +299,9 @@ class TestBlockOrder:
         decoder = dmp.decoder
         assert isinstance(decoder.block1.activation, nn.LeakyReLU) and decoder.block1.activation.negative_slope == 0.2
         assert isinstance(decoder.block2.activation, nn.Identity)
-        assert not any(isinstance(module, nn.LeakyReLU) for module in decoder.block2.modules())
+        # The only one left is inside the message MLP, between its two layers.
+        activations = [module for module in decoder.block2.modules() if isinstance(module, nn.LeakyReLU)]
+        assert activations == [decoder.block2.aggregation.activation]
 
         first, first_block = capture_outputs(decoder.block1.aggregation), capture_outputs(decoder.block1)
         last = capture_outputs(decoder.block2.aggregation)
@@ -330,7 +346,7 @@ class TestOffsetInjection:
         target_features = dmp.encode_offsets(make_offsets(CMU_PARENTS, seed=1), target)
         dmp.decode(dmp.encode(make_motion(AMASS_PARENTS), source, source_features), target, target_features)
 
-        # (features, their channels, frames): each block's own features, then the offsets of its stage.
+        # (offsets, the block's channels, frames): each block's own features, and the offsets of its stage.
         expected = {
             "encoder1": (source_features[0], 4, WINDOW),
             "encoder2": (source_features[1], 32, WINDOW // 2),
@@ -338,9 +354,9 @@ class TestOffsetInjection:
             "decoder2": (target_features[0], 32, WINDOW),
         }
         for name, (features, channels, frames) in expected.items():
-            injected, = aggregated[name]
-            assert injected.shape == (BATCH_SIZE, channels + features.shape[1], features.shape[2], frames)
-            assert torch.equal(injected[:, channels:], features.expand(-1, -1, -1, frames))
+            (x, _, offset), = aggregated[name]
+            assert x.shape == (BATCH_SIZE, channels, features.shape[2], frames)
+            assert offset is features
 
     def test_the_reverse_aggregation_runs_on_the_rows_of_the_targets_encoded_offsets(self):
         dmp = make_model()
@@ -382,7 +398,7 @@ class TestDiscriminator:
         assert type(discriminator) is PatchDiscriminator
         assert discriminator.conv1.in_channels == 3 * len(CMU_PARENTS) and discriminator.conv1.kernel_size == (15,)
         # A single positional patch, not a graph module.
-        assert not any(isinstance(module, (NeighborAggregation, GroupPool)) for module in discriminator.modules())
+        assert not any(isinstance(module, (MessageAggregation, GroupPool)) for module in discriminator.modules())
 
         for parents in (AMASS_PARENTS, CMU_PARENTS):
             scores = discriminator(torch.randn(BATCH_SIZE, WINDOW, len(parents), 3))

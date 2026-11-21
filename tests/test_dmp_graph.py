@@ -1,5 +1,5 @@
 """
-DMP's graph: the two-pool reduction to a primitive graph, and the neighbor sets the pooling groups give.
+DMP's graph: the two-pool reduction to a primitive graph, and every stage's neighbors.
 """
 
 from __future__ import annotations
@@ -8,13 +8,12 @@ import pytest
 import torch
 
 from motion_retargeting.methods.dmp.graph import (
-    NEIGHBOR_SETS,
+    adjacency,
     chains,
     edge_list,
     neighbor_weights,
     pooled_edges,
     pooling_groups,
-    pooling_neighbors,
     primitive_graph,
     skeleton_graph,
 )
@@ -170,49 +169,45 @@ class TestPoolingGroups:
 class TestNeighbors:
     @pytest.mark.parametrize("name", SKELETONS)
     @pytest.mark.parametrize("stage", [0, 1])
-    def test_a_rows_neighbors_are_its_pooling_group_and_the_global_rows(self, name, stage):
-        edges, groups = stage_groups(SKELETONS[name])[stage]
-        neighbors = pooling_neighbors(groups)
-        num_rows = len(edges) + 2
+    def test_an_edges_neighbors_share_a_joint_with_it_and_the_global_rows_read_every_edge(self, name, stage):
+        edges, _ = stage_groups(SKELETONS[name])[stage]
+        neighbors = adjacency(edges)
+        num_edges = len(edges)
 
-        assert len(neighbors) == num_rows
-        for group in groups:
-            for position, row in enumerate(group):
-                root_side, itself, leaf_side, global_rotation, global_position = neighbors[row]
-                assert root_side + itself + leaf_side == group and itself == [row]
-                assert root_side == group[:position]
-                assert (global_rotation, global_position) == ([num_rows - 2], [num_rows - 1])
+        assert len(neighbors) == num_edges + 2
+        for row, edge in enumerate(edges):
+            assert neighbors[row][:-2] == [
+                other for other in range(num_edges) if other != row and set(edge) & set(edges[other])
+            ]
+            assert neighbors[row][-2:] == [num_edges, num_edges + 1]
+        assert neighbors[num_edges] == list(range(num_edges)) + [num_edges + 1]
+        assert neighbors[num_edges + 1] == list(range(num_edges)) + [num_edges]
 
     @pytest.mark.parametrize("name", SKELETONS)
-    def test_every_row_of_every_stage_receives_the_global_rotation_and_the_global_position(self, name):
+    def test_every_row_of_every_stage_averages_itself_and_its_neighbors(self, name):
         for stage in skeleton_graph(SKELETONS[name]).stages:
-            num_rows = stage.neighbors.shape[1]
-            rotation = stage.neighbors[NEIGHBOR_SETS.index("global_rotation")]
-            position = stage.neighbors[NEIGHBOR_SETS.index("global_position")]
+            num_rows = stage.neighbors.shape[0]
+            assert stage.neighbors.shape == (num_rows, num_rows)
+            assert torch.allclose(stage.neighbors.sum(dim=1), torch.ones(num_rows))
+            assert (stage.neighbors.diagonal() > 0).all()
+            # Every row reads both global rows, and they read every row.
+            assert (stage.neighbors[:, -2:] > 0).all() and (stage.neighbors[-2:] > 0).all()
 
-            assert torch.equal(rotation[:, num_rows - 2], torch.ones(num_rows)) and rotation.sum() == num_rows
-            assert torch.equal(position[:, num_rows - 1], torch.ones(num_rows)) and position.sum() == num_rows
+    def test_neighbors_follow_shared_joints_rather_than_the_pooling_groups(self):
+        (edges, _), (pooled, _) = stage_groups(AMASS_PARENTS)
 
-    def test_neighbors_follow_the_pooling_groups_rather_than_graph_distance(self):
-        (edges, groups), (pooled, whole) = stage_groups(AMASS_PARENTS)
+        # Edge 3 (1 -> 4) is pooled with edge 0 (0 -> 1) but also shares joint 4 with edge 6 (4 -> 7).
+        assert adjacency(edges)[3] == [0, 6, 21, 22]
+        # Edge 0 leaves the root with edges 1 and 2.
+        assert adjacency(edges)[0] == [1, 2, 3, 21, 22]
 
-        # Edges 3 (1 -> 4) and 6 (4 -> 7) share a joint, but edge 3 is pooled with edge 0 and edge 6 with edge 9.
-        assert pooling_neighbors(groups)[3] == [[0], [3], [], [21], [22]]
-        assert pooling_neighbors(groups)[6] == [[], [6], [9], [21], [22]]
+        # After the first pool the left leg is rows 0 (0 -> 4) and 1 (4 -> 10).
+        assert adjacency(pooled)[1] == [0, 11, 12]
 
-        # After the first pool the left leg is rows 0 and 1, and the second pool takes it whole.
-        assert pooling_neighbors(whole)[1] == [[0], [1], [], [11], [12]]
+    def test_weights_average_each_row_with_its_neighbors(self):
+        weights = neighbor_weights([[1, 2], [0], [0, 1, 3], [2]])
 
-    def test_weights_average_each_set_and_leave_an_empty_set_at_zero(self):
-        weights = neighbor_weights([
-            [[], [0], [1, 2], [3], [4]],
-            [[0], [1], [2], [3], [4]],
-            [[0, 1], [2], [], [3], [4]],
-            [[], [3], [], [3], [4]],
-            [[], [4], [], [3], [4]],
-        ])
-
-        assert weights.shape == (len(NEIGHBOR_SETS), 5, 5)
-        assert weights[2, 0].tolist() == [0.0, 0.5, 0.5, 0.0, 0.0]
-        assert weights[0, 0].tolist() == [0.0] * 5
-        assert weights[0, 2].tolist() == [0.5, 0.5, 0.0, 0.0, 0.0]
+        assert weights.shape == (4, 4)
+        assert torch.equal(weights[0], torch.tensor([1 / 3, 1 / 3, 1 / 3, 0.0]))
+        assert weights[1].tolist() == [0.5, 0.5, 0.0, 0.0]
+        assert weights[2].tolist() == [0.25] * 4

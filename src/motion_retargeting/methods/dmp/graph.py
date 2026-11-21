@@ -1,5 +1,5 @@
 """
-DMP's graph: a skeleton's two pooling operations, and the neighbor sets they give its rows.
+DMP's graph: a skeleton's two pooling operations, and every stage's neighbors.
 
 Nothing here is a module and no module keeps any of it. A forward pass computes a skeleton's graph from
 its parents (`skeleton_graph`) and hands each layer the stage it runs on as an argument.
@@ -18,9 +18,6 @@ import torch
 
 # The root joint. It is always a node of the graph, however many edges leave it.
 ROOT = 0
-
-# A row's neighbor sets, in the order `NeighborAggregation` combines them.
-NEIGHBOR_SETS = ("root_side", "self", "leaf_side", "global_rotation", "global_position")
 
 
 def edge_list(parents: Sequence[int]) -> List[List[int]]:
@@ -73,29 +70,25 @@ def pooled_edges(edges: Sequence[Sequence[int]], groups: Sequence[Sequence[int]]
     return [[edges[group[0]][0], edges[group[-1]][1]] for group in groups[:-2]]
 
 
-def pooling_neighbors(groups: Sequence[Sequence[int]]) -> List[List[List[int]]]:
+def adjacency(edges: Sequence[Sequence[int]]) -> List[List[int]]:
     """
-    Every row's neighbor sets, read off the pooling groups: per row, one list of rows per entry of
-    `NEIGHBOR_SETS`. A row's neighbors are the rows it is pooled with, kept apart as those before it along
-    the chain, itself and those after it, and for every row the global rotation and the global position.
+    Every row's neighbors on the graph of `edges`, the row itself left out:
+      - an edge row: the edge rows sharing a joint with it, then the global rotation and the global position
+      - a global row: every edge row, then the other global row
 
-    The layers' weights are shared by all rows, so the split is what tells the rows of one group apart:
-    unpooling gives them the same features, and one set over the whole group would decode them all alike.
+    Every edge reads both global rows, and both global rows read every edge and each other, so the root's
+    rotation and position are aggregated from the whole body.
     """
-    num_rows = sum(len(group) for group in groups)
-    global_rotation, global_position = num_rows - 2, num_rows - 1
+    num_edges = len(edges)
+    global_rotation, global_position = num_edges, num_edges + 1
+    edge_rows = list(range(num_edges))
 
-    neighbors: List[List[List[int]]] = [[] for _ in range(num_rows)]
-    for group in groups:
-        for position, row in enumerate(group):
-            neighbors[row] = [
-                list(group[:position]),
-                [row],
-                list(group[position + 1:]),
-                [global_rotation],
-                [global_position],
-            ]
-    return neighbors
+    neighbors = [
+        [other for other in edge_rows if other != row and set(edges[row]) & set(edges[other])]
+        + [global_rotation, global_position]
+        for row in edge_rows
+    ]
+    return neighbors + [edge_rows + [global_position], edge_rows + [global_rotation]]
 
 
 def primitive_graph(edges: Sequence[Sequence[int]]) -> List[List[int]]:
@@ -116,19 +109,16 @@ def averaging_weights(sets: Sequence[Sequence[int]], num_columns: int) -> torch.
     return torch.tensor(weights)
 
 
-def neighbor_weights(neighbors: Sequence[Sequence[Sequence[int]]]) -> torch.Tensor:
-    """ Neighbor sets as averaging weights [S, R, R]: entry [s, r] averages set s of row r. """
-    return torch.stack([
-        averaging_weights([sets[index] for sets in neighbors], len(neighbors))
-        for index in range(len(NEIGHBOR_SETS))
-    ])
+def neighbor_weights(neighbors: Sequence[Sequence[int]]) -> torch.Tensor:
+    """ [R, R]: row i averages its neighbors and itself, the rows `MessageAggregation` sends it messages from. """
+    return averaging_weights([[row, *rows] for row, rows in enumerate(neighbors)], len(neighbors))
 
 
 @dataclass
 class Stage:
     """ One graph of a skeleton's pooling hierarchy, as the arguments its layers take in forward. """
-    neighbors: torch.Tensor  # [S, R, R], every row's neighbor sets as averaging weights
-    groups: torch.Tensor     # [R_pooled, R], the pooling groups of this graph as averaging weights
+    neighbors: torch.Tensor  # [R, R], every row averaging its neighbors (`adjacency`) and itself
+    groups: torch.Tensor     # [R_pooled, R], the pooling groups of this graph as (plain) averaging weights
 
 
 @dataclass
@@ -149,7 +139,7 @@ def skeleton_graph(parents: Sequence[int], device: Optional[torch.device] = None
     for whole_chains in (False, True):
         groups = pooling_groups(edges, whole_chains)
         stages.append(Stage(
-            neighbors=neighbor_weights(pooling_neighbors(groups)).to(device),
+            neighbors=neighbor_weights(adjacency(edges)).to(device),
             groups=averaging_weights(groups, len(edges) + 2).to(device),
         ))
         edges = pooled_edges(edges, groups)

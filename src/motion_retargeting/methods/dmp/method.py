@@ -21,6 +21,10 @@ from .graph import skeleton_graph
 from .kinematics import end_effectors, skeleton_height, world_positions
 from .model import DMPModel
 
+# The networks' architecture, recorded in checkpoints: "message-passing" is MessageAggregation with weighted
+# pooling. Checkpoints without it were saved with the earlier neighbor-averaging aggregation.
+ARCHITECTURE = "message-passing"
+
 
 @dataclass
 class SourceState:
@@ -399,6 +403,7 @@ class DMPMethod(RetargetingMethod):
         """
         return {
             "method": "dmp",
+            "architecture": ARCHITECTURE,
             "skeletons": [
                 {
                     "parents": skeleton.parents.tolist(),
@@ -421,7 +426,8 @@ class DMPMethod(RetargetingMethod):
     def load_state_dict(self, state_dict: Dict[str, Any]) -> None:
         """
         Rejects, rather than reusing its weights, a checkpoint of another method, of the per-group domains DMP had
-        before the single motion domain, or of other skeleton topologies, banks or normalization statistics.
+        before the single motion domain, of an earlier network architecture (`ARCHITECTURE`), or of other skeleton
+        topologies, banks or normalization statistics.
         """
         incompatible = "Checkpoint is incompatible with this DMP setup: "
         saved = state_dict.get("metadata") or {}
@@ -430,6 +436,11 @@ class DMPMethod(RetargetingMethod):
         if "skeletons" not in saved:
             raise ValueError(
                 incompatible + "it was saved with separate dataset groups (domains), before DMP had one motion domain"
+            )
+        if saved.get("architecture") != ARCHITECTURE:
+            raise ValueError(
+                incompatible + "it was saved with an earlier network architecture (the neighbor-averaging aggregation "
+                "with plain-mean pooling, before MLP message passing and weighted pooling); retrain it"
             )
 
         current = self.checkpoint_metadata()["skeletons"]
