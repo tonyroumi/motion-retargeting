@@ -132,10 +132,15 @@ def default_motion_encoder() -> BlocksConfig:
 
 
 def default_motion_decoder() -> BlocksConfig:
-    """ The motion encoder mirrored: each block doubles the frames and is injected the offsets of its stage. """
+    """
+    The motion encoder mirrored: each block doubles the frames and is injected the offsets of its stage. The last
+    block's messages are 32 wide rather than its 4 output channels.
+    """
     return BlocksConfig(
         block1=BlockConfig(in_channels=64, out_channels=32, offset_channels=16, kernel_size=15, time_scale=2),
-        block2=BlockConfig(in_channels=32, out_channels=4, offset_channels=3, kernel_size=15, time_scale=2),
+        block2=BlockConfig(
+            in_channels=32, out_channels=4, offset_channels=3, kernel_size=15, time_scale=2, hidden_channels=32
+        ),
     )
 
 

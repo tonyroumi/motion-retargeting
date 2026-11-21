@@ -73,6 +73,8 @@ method:
         offset_channels: 3
         kernel_size: 15
         time_scale: 2
+        # Messages as wide as the block's input, not its 4 output channels (default: out_channels).
+        hidden_channels: 32
 
     motion_discriminator:
       hidden_dim: 256
