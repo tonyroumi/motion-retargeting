@@ -32,9 +32,10 @@ are zero. Every block aggregates by message passing: on every frame each row i r
 `MLP([h_i, role_i, h_j, o_j, role_j])` from each neighbor j, `o_j` being j's offset features at that stage (the raw
 bone offset at the skeleton's own graph, the offset encoder's features after its first pool; none in the offset
 encoder itself) and `role_i`, `role_j` learned embeddings of the receiver's and the sender's role (joint or root
-position; `role_channels` wide, 8 by default). A skip connection carries `h_i` past the messages: one convolution over
-time reads `[h_i, mean of the messages]`. Each block has its own two-layer MLP (`hidden_channels` wide, `out_channels`
-by default), role embedding and convolution, shared by all rows and skeletons. An encoder
+position; `role_channels` wide, 8 by default). Its new features are a linear self term `W_self [h_i, o_i, role_i]`
+(`o_i` zero on the root position) plus the mean of those messages, then one convolution over time. Each block has its
+own two-layer MLP (`hidden_channels` wide, `out_channels` by default), self term, role embedding and convolution,
+shared by all rows and skeletons. An encoder
 block aggregates, pools and activates. Pooling is a learned weighted average of each group: a small scorer reads every
 row's `[h_i, o_i]`, its scores averaged over the window and softmaxed within the group, and starts as the plain mean.
 A decoder block upsamples, unpools by copying, then aggregates with the target skeleton's offsets (no activation after

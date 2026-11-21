@@ -85,10 +85,11 @@ class TestSharedModules:
             assert layer(x, neighbors, offset).shape == (BATCH_SIZE, 8, rows, WINDOW // 2)
 
         # Its weights are sized by channels alone: messages from [h_i, role_i, h_j, o_j, role_j], 8 wide, with one
-        # 8-wide embedding per role, then 15 frames of [h_i, mean message].
+        # 8-wide embedding per role, a self term as wide, then 15 frames.
         assert layer.roles.weight.shape == (2, 8)
         assert layer.receiver.weight.shape == (8, 12, 1, 1) and layer.sender.weight.shape == (8, 15, 1, 1)
-        assert layer.conv.weight is weight and weight.shape == (8, 4 + 8, 1, 15)
+        assert layer.self_term.weight.shape == (8, 15, 1, 1)
+        assert layer.conv.weight is weight and weight.shape == (8, 8, 1, 15)
         assert list(layer.buffers()) == []
 
     def test_one_instance_of_each_network_runs_both_skeletons(self):
@@ -183,10 +184,10 @@ class TestMessageAggregation:
 
         assert changed_rows(layer(x, neighbors), layer(moved, neighbors)) == readers
 
-    def test_each_row_is_the_convolution_of_its_features_and_the_mean_of_its_mlp_messages(self):
+    def test_each_row_is_its_self_term_plus_the_mean_of_its_mlp_messages_then_the_convolution(self):
         torch.manual_seed(0)
         layer = MessageAggregation(in_channels=3, out_channels=5, offset_channels=2, kernel_size=3)
-        # Row 3 has no neighbors: a zero mean message.
+        # Row 3 has no neighbors: only its self term.
         neighbors = [[1, 2], [0], [0, 1], []]
         x, offset = torch.randn(2, 3, 4, 6), torch.randn(2, 2, 4, 1)
 
@@ -200,12 +201,15 @@ class TestMessageAggregation:
             hidden = nn.functional.leaky_relu(torch.einsum("hc,bct->bht", first, pair) + layer.receiver.bias[:, None], 0.2)
             return torch.einsum("oh,bht->bot", layer.message.weight[:, :, 0, 0], hidden) + layer.message.bias[:, None]
 
-        mean = torch.stack([
-            torch.stack([message(i, j) for j in rows]).mean(dim=0) if rows else torch.zeros(2, 5, 6)
+        def self_term(i):
+            own = torch.cat([x[:, :, i], offset[:, :, i].expand(-1, -1, 6), role[:, i]], dim=1)
+            return torch.einsum("hc,bct->bht", layer.self_term.weight[:, :, 0, 0], own) + layer.self_term.bias[:, None]
+
+        updated = torch.stack([
+            self_term(i) + (torch.stack([message(i, j) for j in rows]).mean(dim=0) if rows else 0.0)
             for i, rows in enumerate(neighbors)
         ], dim=2)
-        # The skip connection: the row's own features, unchanged, next to its mean message.
-        expected = layer.conv(torch.cat([x, mean], dim=1))
+        expected = layer.conv(updated)
 
         assert torch.allclose(layer(x, neighbor_weights(neighbors), offset), expected, atol=1e-5)
 
