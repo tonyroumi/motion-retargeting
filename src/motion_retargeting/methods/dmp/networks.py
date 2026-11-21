@@ -42,14 +42,18 @@ class PatchDiscriminatorConfig:
 class MessageAggregation(nn.Module):
     """
     Message passing over a graph's rows, then one convolution over time. Per frame, every row i receives a
-    message from each of its neighbors j and from itself,
+    message from each of its neighbors j (itself excluded),
 
         m_ij = MLP([h_i, role_i, h_j, o_j, role_j])
 
     with o_j row j's offset features (none in the offset encoder) and role_i, role_j the learned embeddings of
-    the receiver's and the sender's roles (`graph.row_roles`: bone, root rotation or root position), and its
-    new features are the mean of those messages. The MLP (two layers, LeakyReLU between), the role embedding
-    and the convolution are this block's own, shared by all rows.
+    the receiver's and the sender's roles (`graph.row_roles`: bone, root rotation or root position). Its own
+    features enter through a separate linear self term, so its new features are
+
+        h_i' = W_self [h_i, o_i, role_i] + mean_j m_ij
+
+    (the self term alone for a row without neighbors). The MLP (two layers, LeakyReLU between), W_self, the
+    role embedding and the convolution are this block's own, shared by all rows.
 
     The MLP's first layer is applied as one linear map of [h_i, role_i] plus one of [h_j, o_j, role_j], each
     computed per row before the pairs are gathered, and its second layer, being linear, after the mean: the
@@ -82,6 +86,8 @@ class MessageAggregation(nn.Module):
         )
         self.activation = nn.LeakyReLU(negative_slope=0.2)
         self.message = nn.Conv2d(hidden_channels, hidden_channels, kernel_size=1)
+        # W_self, on [h_i, o_i, role_i]: the same per-row input as the sender's map.
+        self.self_term = nn.Conv2d(in_channels + offset_channels + role_channels, hidden_channels, kernel_size=1)
         self.conv = nn.Conv2d(
             hidden_channels,
             out_channels,
@@ -94,20 +100,20 @@ class MessageAggregation(nn.Module):
     def forward(self, x: torch.Tensor, neighbors: torch.Tensor, offset: Optional[torch.Tensor] = None) -> torch.Tensor:
         """
         x:         [B, C, R, T]
-        neighbors: [R, R], row i averaging its neighbors and itself (`graph.neighbor_weights`)
+        neighbors: [R, R], row i averaging its neighbors, itself excluded (`graph.neighbor_weights`)
         offset:    [B, C_offset, R, 1], every row's static offset features, or None
         """
         batch, _, rows, frames = x.shape
         role = self.roles(row_roles(rows, x.device)).T[None, :, :, None].expand(batch, -1, -1, frames)  # [B, E, R, T]
+        own = torch.cat([inject(x, offset), role], dim=1)  # [h_i, o_i, role_i] of every row
 
         receivers, senders = neighbors.nonzero(as_tuple=True)  # [P] each, one entry per message
-        hidden = (
-            self.receiver(torch.cat([x, role], dim=1))[:, :, receivers]
-            + self.sender(torch.cat([inject(x, offset), role], dim=1))[:, :, senders]
-        )
+        hidden = self.receiver(torch.cat([x, role], dim=1))[:, :, receivers] + self.sender(own)[:, :, senders]
         weighted = self.activation(hidden) * neighbors[receivers, senders][:, None]
-        mean = weighted.new_zeros(*x.shape[:1], weighted.shape[1], *x.shape[2:]).index_add(2, receivers, weighted)
-        return self.conv(self.message(mean))
+        mean = weighted.new_zeros(batch, weighted.shape[1], rows, frames).index_add(2, receivers, weighted)
+        # A row without neighbors has no mean message (its zero sum would otherwise pick up the second layer's bias).
+        has_neighbors = (neighbors.sum(dim=1) > 0).to(x.dtype)[:, None]  # [R, 1]
+        return self.conv(self.self_term(own) + self.message(mean) * has_neighbors)
 
 
 class GroupPool(nn.Module):

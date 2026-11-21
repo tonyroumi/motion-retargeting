@@ -21,10 +21,11 @@ from .graph import skeleton_graph
 from .kinematics import end_effectors, skeleton_height, world_positions
 from .model import DMPModel
 
-# The networks' architecture, recorded in checkpoints: "message-passing-roles" is MessageAggregation with role
-# embeddings and weighted pooling. "message-passing" was the same without roles; checkpoints without any were
-# saved with the earlier neighbor-averaging aggregation.
-ARCHITECTURE = "message-passing-roles"
+# The networks' architecture, recorded in checkpoints: "message-passing-roles-self" is MessageAggregation with role
+# embeddings and a separate self term, and weighted pooling. "message-passing-roles" had the self message in the
+# neighbor mean, and "message-passing" had no roles either; checkpoints without any were saved with the earlier
+# neighbor-averaging aggregation.
+ARCHITECTURE = "message-passing-roles-self"
 
 
 @dataclass

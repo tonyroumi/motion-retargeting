@@ -183,10 +183,11 @@ class TestMessageAggregation:
 
         assert changed_rows(layer(x, neighbors), layer(moved, neighbors)) == readers
 
-    def test_each_row_is_the_mean_of_its_mlp_messages_then_the_convolution(self):
+    def test_each_row_is_its_self_term_plus_the_mean_of_its_mlp_messages_then_the_convolution(self):
         torch.manual_seed(0)
         layer = MessageAggregation(in_channels=3, out_channels=5, offset_channels=2, kernel_size=3)
-        neighbors = [[1, 2], [0], [0, 1, 3], [2]]
+        # Row 3 has no neighbors: only its self term.
+        neighbors = [[1, 2], [0], [0, 1], []]
         x, offset = torch.randn(2, 3, 4, 6), torch.randn(2, 2, 4, 1)
 
         # The MLP on the concatenated [h_i, role_i, h_j, o_j, role_j], one message at a time. Rows 0 and 1 are
@@ -199,10 +200,15 @@ class TestMessageAggregation:
             hidden = nn.functional.leaky_relu(torch.einsum("hc,bct->bht", first, pair) + layer.receiver.bias[:, None], 0.2)
             return torch.einsum("oh,bht->bot", layer.message.weight[:, :, 0, 0], hidden) + layer.message.bias[:, None]
 
-        mean = torch.stack([
-            torch.stack([message(i, j) for j in [i, *rows]]).mean(dim=0) for i, rows in enumerate(neighbors)
+        def self_term(i):
+            own = torch.cat([x[:, :, i], offset[:, :, i].expand(-1, -1, 6), role[:, i]], dim=1)
+            return torch.einsum("hc,bct->bht", layer.self_term.weight[:, :, 0, 0], own) + layer.self_term.bias[:, None]
+
+        updated = torch.stack([
+            self_term(i) + (torch.stack([message(i, j) for j in rows]).mean(dim=0) if rows else 0.0)
+            for i, rows in enumerate(neighbors)
         ], dim=2)
-        expected = layer.conv(mean)
+        expected = layer.conv(updated)
 
         assert torch.allclose(layer(x, neighbor_weights(neighbors), offset), expected, atol=1e-5)
 

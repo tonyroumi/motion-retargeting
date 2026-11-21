@@ -121,14 +121,17 @@ def averaging_weights(sets: Sequence[Sequence[int]], num_columns: int) -> torch.
 
 
 def neighbor_weights(neighbors: Sequence[Sequence[int]]) -> torch.Tensor:
-    """ [R, R]: row i averages its neighbors and itself, the rows `MessageAggregation` sends it messages from. """
-    return averaging_weights([[row, *rows] for row, rows in enumerate(neighbors)], len(neighbors))
+    """
+    [R, R]: row i averages its neighbors, itself excluded: the rows `MessageAggregation` sends it messages from (its
+    own features enter through a separate self term). A row without neighbors is a zero row.
+    """
+    return averaging_weights(neighbors, len(neighbors))
 
 
 @dataclass
 class Stage:
     """ One graph of a skeleton's pooling hierarchy, as the arguments its layers take in forward. """
-    neighbors: torch.Tensor  # [R, R], every row averaging its neighbors (`adjacency`) and itself
+    neighbors: torch.Tensor  # [R, R], every row averaging its neighbors (`adjacency`), itself excluded
     groups: torch.Tensor     # [R_pooled, R], the pooling groups of this graph as (plain) averaging weights
 
 

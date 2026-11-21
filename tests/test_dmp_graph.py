@@ -184,14 +184,16 @@ class TestNeighbors:
         assert neighbors[num_edges + 1] == list(range(num_edges)) + [num_edges]
 
     @pytest.mark.parametrize("name", SKELETONS)
-    def test_every_row_of_every_stage_averages_itself_and_its_neighbors(self, name):
+    def test_every_row_of_every_stage_averages_its_neighbors_but_not_itself(self, name):
         for stage in skeleton_graph(SKELETONS[name]).stages:
             num_rows = stage.neighbors.shape[0]
             assert stage.neighbors.shape == (num_rows, num_rows)
             assert torch.allclose(stage.neighbors.sum(dim=1), torch.ones(num_rows))
-            assert (stage.neighbors.diagonal() > 0).all()
-            # Every row reads both global rows, and they read every row.
-            assert (stage.neighbors[:, -2:] > 0).all() and (stage.neighbors[-2:] > 0).all()
+            assert (stage.neighbors.diagonal() == 0).all()
+            # Every row reads both global rows, and they read every row, each besides itself.
+            off_diagonal = 1 - torch.eye(num_rows)
+            assert ((stage.neighbors > 0) == (off_diagonal > 0))[:, -2:].all()
+            assert ((stage.neighbors > 0) == (off_diagonal > 0))[-2:].all()
 
     def test_neighbors_follow_shared_joints_rather_than_the_pooling_groups(self):
         (edges, _), (pooled, _) = stage_groups(AMASS_PARENTS)
@@ -204,10 +206,11 @@ class TestNeighbors:
         # After the first pool the left leg is rows 0 (0 -> 4) and 1 (4 -> 10).
         assert adjacency(pooled)[1] == [0, 11, 12]
 
-    def test_weights_average_each_row_with_its_neighbors(self):
-        weights = neighbor_weights([[1, 2], [0], [0, 1, 3], [2]])
+    def test_weights_average_each_rows_neighbors_and_leave_a_row_without_any_at_zero(self):
+        weights = neighbor_weights([[1, 2], [0], [0, 1, 3], []])
 
         assert weights.shape == (4, 4)
-        assert torch.equal(weights[0], torch.tensor([1 / 3, 1 / 3, 1 / 3, 0.0]))
-        assert weights[1].tolist() == [0.5, 0.5, 0.0, 0.0]
-        assert weights[2].tolist() == [0.25] * 4
+        assert weights[0].tolist() == [0.0, 0.5, 0.5, 0.0]
+        assert weights[1].tolist() == [1.0, 0.0, 0.0, 0.0]
+        assert torch.equal(weights[2], torch.tensor([1 / 3, 1 / 3, 0.0, 1 / 3]))
+        assert weights[3].tolist() == [0.0] * 4
