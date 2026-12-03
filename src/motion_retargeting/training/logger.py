@@ -10,8 +10,7 @@ class MetricLogger:
     Minimal metric logger:
       - accumulation / averaging: `update` adds a step's metrics to running sums,
         `average` returns the per-key means since the last `average` and resets them
-      - storage: every `write` is kept in `history` as {key: [(step, value), ...]}
-      - TensorBoard (on by default): every `write` is also sent to a SummaryWriter
+      - TensorBoard (on by default): every `write` is sent to a SummaryWriter
       - display: `display` prints a formatted metrics table, only when `verbose`
     """
 
@@ -22,7 +21,6 @@ class MetricLogger:
         verbose: bool = True,
     ):
         self.verbose = verbose
-        self.history: dict[str, list[tuple[int, float]]] = {}
 
         self._sums: dict[str, float] = {}
         self._counts: dict[str, int] = {}
@@ -46,12 +44,11 @@ class MetricLogger:
         return means
 
     def write(self, metrics: dict[str, float], step: int) -> None:
-        """ Store the metrics at `step` in `history` and, if enabled, TensorBoard. """
+        """ Send the metrics at `step` to TensorBoard, if enabled. """
+        if self.writer is None:
+            return
         for key, value in metrics.items():
-            value = float(value)
-            self.history.setdefault(key, []).append((step, value))
-            if self.writer is not None:
-                self.writer.add_scalar(key, value, step)
+            self.writer.add_scalar(key, float(value), step)
 
     def display(self, header: str, metrics: dict[str, float]) -> None:
         """ Print `header` followed by the metrics table, if `verbose`. """
