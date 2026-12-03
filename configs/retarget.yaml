@@ -1,0 +1,57 @@
+device: cuda
+seed: 0
+
+dataset:
+  sources:
+    - amass
+    - cmu
+    - bandai
+    - lafan1
+    - mixamo
+  params:
+    sequence_length: 64
+    stride: 32
+    target_fps: 30
+    holdout_percent: 5
+    reverse_probability: 0.5
+    seed: 0
+
+method:
+  model:
+    channels: 128
+    edge_channels: 32
+    num_blocks: 2
+    kernel_size: 5
+    # Temperature of the attention's geometric prior, on squared distances in body heights
+    tau: 0.003
+
+  discriminator:
+    channels: 64
+    edge_channels: 16
+    kernel_size: 5
+
+  weights:
+    reconstruction: 1.0
+    cycle: 1.0
+    # On velocities in heights per frame, which are small
+    end_effector: 50.0
+    contact: 50.0
+    adversarial: 0.1
+
+  learning_rate: 0.0002
+  betas: [0.9, 0.999]
+  # Heights per frame under which a source foot counts as planted
+  contact_threshold: 0.002
+
+trainer:
+  batch_size: 32
+  num_workers: 4
+  num_epochs: 100
+
+  log_interval: 50
+  validation_interval: 5
+  checkpoint_interval: 5
+
+  log_dir: logs
+  use_tensorboard: true
+  verbose: true
