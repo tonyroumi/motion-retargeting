@@ -1,23 +1,17 @@
-"""
-Data adapters for different motion capture datasets.
-
-This module provides adapters for loading and processing motion data from different sources.
-"""
+"""Load motion capture datasets into a shared canonical representation."""
 
 from .amass import AMASSAdapter
-from .cmu import CMUAdapter
 from .bandai import BANDAIAdapter
 from .base import MotionSourceAdapter
-from .lafan1 import DogAdapter, LAFAN1Adapter
-from .mixamo import MixamoAdapter, MixamoGroupBAdapter
+from .cmu import CMUAdapter
+from .lafan1 import LAFAN1Adapter
+from .mixamo import MixamoAdapter
 
 __all__ = [
-    'AMASSAdapter',
-    'CMUAdapter',
-    'BANDAIAdapter',
-    'MixamoAdapter',
-    'MixamoGroupBAdapter',
-    'LAFAN1Adapter',
-    'DogAdapter',
-    'MotionSourceAdapter'
+    "AMASSAdapter",
+    "CMUAdapter",
+    "BANDAIAdapter",
+    "MixamoAdapter",
+    "LAFAN1Adapter",
+    "MotionSourceAdapter",
 ]

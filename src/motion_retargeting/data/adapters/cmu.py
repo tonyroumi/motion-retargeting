@@ -1,85 +1,140 @@
-"""
-Adapter for the CMU Graphics Lab motion capture database, stored as ASF/AMC
-files (one ASF skeleton per subject, many AMC motions per subject).
+"""Load CMU motion from ASF skeletons and AMC clips.
 
-Every CMU subject shares the same joint topology but has its own bone lengths,
-so each clip's MotionData carries its subject's offsets.
+Subjects share a topology but retain their own bone lengths. Joint names identify
+the ASF bone whose rotation they carry. Native trial rates are 120 or 60 fps.
 """
 
 from __future__ import annotations
 
-from .base import MotionSourceAdapter
-
+import math
+import warnings
 from pathlib import Path
-from scipy.spatial.transform import Rotation as R
 from typing import Dict, List, Tuple
+
 import numpy as np
 import torch
+from scipy.spatial.transform import Rotation as R
 
 from motion_retargeting.data.representations.motion import MotionData
 from motion_retargeting.kinematics.quaternions import quat_apply, quat_conjugate, quat_mul
 
+from .base import MotionSourceAdapter
+from .utils import swing
 
 INCHES_TO_METERS = 2.54 / 100.0
 
-# Bones below the wrists are dropped
+# Drop bones below the wrists; toes do not receive synthetic end sites.
 EXCLUDED_BONES = ("lhand", "lthumb", "lfingers", "rhand", "rthumb", "rfingers")
-
-# no toes_end joints on either foot.
 NO_END_SITE_BONES = ("ltoes", "rtoes")
+
+# Symmetric mean AMASS rest directions, facing +X, for each parent-to-child leg bone.
+REST_LEG_BONES: Dict[str, Tuple[float, float, float]] = {
+    "ltibia": (0.0029, -0.9938, -0.1111),
+    "lfoot": (-0.0874, -0.9955, 0.0373),
+    "ltoes": (0.8734, -0.4182, -0.2496),
+    "rtibia": (0.0029, -0.9938, 0.1111),
+    "rfoot": (-0.0874, -0.9955, -0.0373),
+    "rtoes": (0.8734, -0.4182, 0.2496),
+}
+
+# AMC omits frame rates. These subjects use 60 fps except the listed 120-fps takes.
+# Rates come from matching AMASS clips, duplicate takes, and capture-session inference.
+SIXTY_FPS_SUBJECTS: Dict[str, Tuple[str, ...]] = {
+    "60": (),
+    "61": (),
+    "62": (),
+    "74": ("09",),
+    "75": (),
+    "77": ("21", "28"),
+    "79": (),
+    "80": (),
+    "84": ("09",),
+    "88": ("03",),
+    "89": ("02",),
+    "93": (),
+    "103": (),
+    "106": (),
+    "107": (),
+    "115": (),
+    "139": ("21", "28"),
+    "141": (),
+    "143": (),
+}
+# Individual 60-fps takes from otherwise 120-fps subjects.
+SIXTY_FPS_TAKES = ("90_08", "90_09", "90_11", "121_08", "121_09", "121_11")
+
+
+def trial_fps(trial: str) -> float:
+    """Return a CMU trial's native frame rate, given a name such as '07_01'."""
+    subject, take = trial.split("_")
+    if trial in SIXTY_FPS_TAKES or (
+        subject in SIXTY_FPS_SUBJECTS and take not in SIXTY_FPS_SUBJECTS[subject]
+    ):
+        return 60.0
+    return 120.0
 
 
 class CMUAdapter(MotionSourceAdapter):
-    def __init__(
-        self,
-        device: str = "cpu",
-    ):
-        super().__init__("cmu", device=device)
+    end_effectors = {
+        "head": "head",
+        "left_hand": "lwrist",
+        "right_hand": "rwrist",
+        "left_foot": "lfoot",
+        "right_foot": "rfoot",
+    }
 
+    def __init__(self, device: str = "cpu"):
+        super().__init__("cmu", device=device)
         self._asfs = {}
 
     def _extract(self) -> List[MotionData]:
-        files = sorted(p for p in self.raw_dir.rglob(f"*.amc"))
+        files = sorted(self.raw_dir.rglob("*.amc"))
 
         from tqdm import tqdm
 
         motions: List[MotionData] = []
 
         for amc_file in tqdm(files, desc="Extracting CMU Data"):
-
-            asf = self._asf_model(amc_file)
-
-            frames = parse_amc(amc_file)
-
-            if not frames:
-                continue
-
-            root_positions, _, local_rotations = amc_to_tensors(asf, frames)
-
-            root_positions_yup = zforward_to_xforward_vector(torch.as_tensor(root_positions))
-            root_rotation_yup = zforward_to_xforward_quaternion(torch.as_tensor(local_rotations[:, 0]))
-            local_rotations[:, 0] = root_rotation_yup
-
-            # ASF subjects face +Z in their own frame.
-            local_rotations, offsets = zforward_to_xforward_body(
-                torch.as_tensor(local_rotations), torch.as_tensor(asf.offsets)
-            )
-
-            motion = self._construct_motion(
-                parents=asf.parents,
-                offsets=offsets,
-                joint_rotations=local_rotations,
-                root_position=root_positions_yup,
-                fps=120.0,  # CMU reports 120 fps
-                joint_names=asf.joint_names,
-            )
-
-            motions.append(motion)
+            motion = self._read_clip(amc_file)
+            if self._keep(motion, amc_file):
+                motions.append(motion)
 
         return motions
 
+    def _read_clip(self, amc_file: Path) -> MotionData | None:
+        """Read one clip, warning and returning None if fewer than two frames remain."""
+        asf = self._asf_model(amc_file)
+        frames = trim_dropouts(parse_amc(amc_file))
+
+        if len(frames) < 2:
+            warnings.warn(f"cmu: skipping {amc_file}: {len(frames)} frame(s)")
+            return None
+
+        root_positions, _, local_rotations = amc_to_tensors(asf, frames)
+
+        root_position = zforward_to_xforward_vector(torch.as_tensor(root_positions))
+        root_rotation = zforward_to_xforward_quaternion(torch.as_tensor(local_rotations[:, 0]))
+        local_rotations[:, 0] = root_rotation
+
+        # ASF subjects face +Z in their own frame.
+        local_rotations, offsets = zforward_to_xforward_body(
+            torch.as_tensor(local_rotations), torch.as_tensor(asf.offsets)
+        )
+        local_rotations, offsets = amass_rest_legs(
+            asf.parents, asf.joint_names, offsets, local_rotations
+        )
+
+        return self._construct_motion(
+            parents=asf.parents,
+            offsets=offsets,
+            joint_rotations=local_rotations,
+            root_position=root_position,
+            fps=trial_fps(amc_file.stem),
+            joint_names=asf.joint_names,
+        )
+
     def _asf_model(self, amc_file: Path) -> "_ASF":
-        """ The parsed ASF skeleton of an AMC file's subject ("01_02.amc" -> "01.asf"), parsed once. """
+        """Cache each subject's skeleton ('01_02.amc' uses '01.asf')."""
         subject = amc_file.stem.split("_")[0]
         if subject not in self._asfs:
             self._asfs[subject] = parse_asf(amc_file.with_name(f"{subject}.asf"))
@@ -87,9 +142,7 @@ class CMUAdapter(MotionSourceAdapter):
 
 
 class _ASF:
-    """
-    Parsed ASF skeleton, flattened to joints.
-    """
+    """Parsed ASF bone data and its flattened joint hierarchy."""
 
     def __init__(self):
         self.scale: float = 1.0
@@ -105,10 +158,12 @@ class _ASF:
         self.joint_names: List[str] = []
         self.parents: List[int] = []
         self.offsets: List[np.ndarray] = []
-        self.joint_bone: List[str | None] = []  # bone whose rotation drives each joint (None for end sites)
+        # The bone driving each joint's rotation; end sites have no bone.
+        self.joint_bone: List[str | None] = []
 
 
 def parse_asf(path: Path) -> _ASF:
+    """Read an ASF skeleton, convert lengths to meters, and flatten its hierarchy."""
     asf = _ASF()
 
     section = None
@@ -130,6 +185,8 @@ def parse_asf(path: Path) -> _ASF:
         if section == "units":
             if tokens[0] == "length":
                 length_unit = float(tokens[1])
+            elif tokens[0] == "angle" and tokens[1].lower() != "deg":
+                raise ValueError(f"{path}: angle unit {tokens[1]!r}, only 'deg' is supported")
 
         elif section == "root":
             if tokens[0] == "order":
@@ -169,7 +226,13 @@ def parse_asf(path: Path) -> _ASF:
     for name in asf.bone_vectors:
         asf.bone_vectors[name] = asf.bone_vectors[name] * asf.scale
 
-    # Flatten the bone hierarchy into joints (depth-first, parents before children).
+    _flatten_asf(asf)
+    return asf
+
+
+def _flatten_asf(asf: _ASF) -> None:
+    """Build depth-first joint arrays, omitting fixed root bones and excluded end sites."""
+
     def add_joint(name: str, parent: int, offset: np.ndarray, bone_name: str | None) -> int:
         asf.joint_names.append(name)
         asf.parents.append(parent)
@@ -183,31 +246,25 @@ def parse_asf(path: Path) -> _ASF:
         for child in asf.children.get(bone_name, []):
             visit(child, joint, asf.bone_vectors[bone_name])
 
-        # Only leaves of the ASF hierarchy get an end site; bones that lost their children
-        # to EXCLUDED_BONES (the wrists) still have a hierarchy entry and stay plain leaves,
-        # as do NO_END_SITE_BONES (the toes).
+        # Pruned wrists still have a hierarchy entry, so they receive no end site.
         if bone_name not in asf.children and bone_name not in NO_END_SITE_BONES:
             add_joint(f"{bone_name}_end", joint, asf.bone_vectors[bone_name], None)
 
     root = add_joint("root", -1, np.zeros(3), "root")
     for child in asf.children.get("root", []):
         if asf.bone_dofs.get(child):
-            # Root bones start at the root, so their joints sit at the root (zero offset).
+            # Rotating root bones begin at the root position.
             visit(child, root, np.zeros(3))
         else:
-            # A DOF-less root bone (lhipjoint / rhipjoint) never rotates, so its joint would
-            # only duplicate the root: skip it and attach its children to the root directly,
-            # offset by the bone's vector.
+            # Fixed hip bones contribute offsets without duplicating the root joint.
             for grandchild in asf.children.get(child, []):
                 visit(grandchild, root, asf.bone_vectors[child])
 
     asf.offsets = np.stack(asf.offsets)
 
-    return asf
-
 
 def parse_amc(path: Path) -> List[Dict[str, List[float]]]:
-    """ Returns one {bone_name: dof values} dict per frame. """
+    """Read one {bone_name: degree-of-freedom values} dictionary per frame."""
     frames: List[Dict[str, List[float]]] = []
 
     for raw_line in path.read_text().splitlines():
@@ -228,20 +285,36 @@ def parse_amc(path: Path) -> List[Dict[str, List[float]]]:
     return frames
 
 
+def trim_dropouts(frames: List[Dict[str, List[float]]]) -> List[Dict[str, List[float]]]:
+    """Trim all-zero frames at the clip boundaries, preserving interior frames."""
+
+    def empty(frame: Dict[str, List[float]]) -> bool:
+        return not any(value for values in frame.values() for value in values)
+
+    start, end = 0, len(frames)
+    while start < end and empty(frames[start]):
+        start += 1
+    while end > start and empty(frames[end - 1]):
+        end -= 1
+    return frames[start:end]
+
+
 def axis_rotation(axis: Tuple[List[float], str]) -> R:
-    """ ASF `axis` (degrees + order, e.g. "XYZ") -> the bone's local-to-global frame rotation C. """
+    """Convert an ASF axis (XYZ angles in degrees, Euler order) to its frame rotation."""
     angles, order = axis
     values = {c: a for c, a in zip("xyz", angles)}
     order = order.lower()
     return R.from_euler(order, [values[c] for c in order], degrees=True)
 
 
-def amc_to_tensors(asf: _ASF, frames: List[Dict[str, List[float]]]) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """
-    Returns:
-      root_positions:  [T, 3] (meters), from the AMC root translation dofs
-      root_rotations:  [T, 4] (w, x, y, z), from the AMC root rotation dofs
-      local_rotations: [T, J, 4] (w, x, y, z), each C * M * C^-1 for its bone
+def amc_to_tensors(
+    asf: _ASF,
+    frames: List[Dict[str, List[float]]],
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Convert AMC channels to positions and (w, x, y, z) quaternions.
+
+    Returns root positions [T, 3] in meters, root rotations [T, 4], and local
+    rotations [T, J, 4]. Bone rotations are C * M * C^-1 in the ASF axis frame.
     """
     num_frames = len(frames)
     num_joints = len(asf.joint_names)
@@ -285,60 +358,80 @@ def amc_to_tensors(asf: _ASF, frames: List[Dict[str, List[float]]]) -> Tuple[np.
     return root_positions, root_rotations, local_rotations
 
 
+def amass_rest_legs(
+    parents: List[int],
+    names: List[str],
+    offsets: torch.Tensor,
+    rotations: torch.Tensor,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Align leg offsets to REST_LEG_BONES while preserving world joint positions.
+
+    Each joint inherits its parent's correction, adjusted by the smallest swing
+    when its only child is a listed leg bone. Other branches retain their frames;
+    CMU's coincident clavicle origins do not define a usable shoulder direction.
+
+        offset_child' = R_parent * offset_child
+        q_joint' = R_parent * q_joint * R_joint^-1
+
+    offsets:   [J, 3], with the body already facing +X
+    rotations: [T, J, 4], local rotations with a global root
+    """
+    identity = offsets.new_tensor([1.0, 0.0, 0.0, 0.0])
+    corrections: List[torch.Tensor] = []
+    for joint, parent in enumerate(parents):
+        correction = identity if parent < 0 else corrections[parent]
+        children = [child for child, p in enumerate(parents) if p == joint]
+        if len(children) == 1 and names[children[0]] in REST_LEG_BONES:
+            bone = quat_apply(correction, offsets[children[0]])
+            target = offsets.new_tensor(REST_LEG_BONES[names[children[0]]])
+            correction = quat_mul(swing(bone, target), correction)
+        corrections.append(correction)
+
+    correction = torch.stack(corrections)  # [J, 4]
+    parent_correction = torch.stack([corrections[max(parent, 0)] for parent in parents])
+
+    new_offsets = quat_apply(parent_correction, offsets)
+    new_offsets[0] = offsets[0]
+
+    new_rotations = quat_mul(rotations, quat_conjugate(correction).expand_as(rotations))
+    new_rotations[:, 1:] = quat_mul(
+        parent_correction[1:].expand_as(new_rotations[:, 1:]), new_rotations[:, 1:]
+    )
+    return new_rotations, new_offsets
+
+
 def zforward_to_xforward_quaternion(q: torch.Tensor) -> torch.Tensor:
-    """
-    Physically rotate an orientation +90 degrees around the Y-axis.
-
-    Quaternion convention: (w, x, y, z)
-    """
-    import math
-
+    """Rotate (w, x, y, z) orientations by +90 degrees about world Y."""
     q_convert = torch.tensor(
-        [
-            math.cos(math.pi / 4),  # w
-            0.0,                    # x
-            math.sin(math.pi / 4),  # y
-            0.0,                    # z
-        ],
+        [math.cos(math.pi / 4), 0.0, math.sin(math.pi / 4), 0.0],
         dtype=q.dtype,
         device=q.device,
     )
-
     return quat_mul(q_convert, q)
 
 
 def zforward_to_xforward_vector(v: torch.Tensor) -> torch.Tensor:
-    """
-    Convert vectors from:
-        Y-up, Z-forward
-    to:
-        Y-up, X-forward
-
-    v: [..., 3]
-    """
+    """Turn Y-up vectors [..., 3] from +Z forward to +X: (x, y, z) -> (z, y, -x)."""
     x, y, z = v.unbind(dim=-1)
-
-    return torch.stack([
-        z,   # new x
-        y,   # new y
-        -x,  # new z
-    ], dim=-1)
+    return torch.stack([z, y, -x], dim=-1)
 
 
-def zforward_to_xforward_body(joint_rotations: torch.Tensor, offsets: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
-    """
-    Re-express a Y-up skeleton that faces +Z in its own frame so that it faces +X, the canonical
-    forward: the rest pose turns +90 degrees about Y, and every joint frame with it, so the root's
-    local +X is the character's forward (as `extract_heading_yup` assumes) and +Z its right.
-    World joint positions, and so the root position, are unchanged:
+def zforward_to_xforward_body(
+    joint_rotations: torch.Tensor,
+    offsets: torch.Tensor,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Turn a skeleton's body frame from +Z forward to canonical +X forward.
 
-        q_root' = q_root * A^-1,  q_j' = A * q_j * A^-1,  offset_j' = A * offset_j
+    Re-express offsets and local rotations by a +90-degree Y turn A, preserving
+    world joint positions. The root's local +X then defines the heading.
 
-    joint_rotations: [T, J, 4] (w, x, y, z); joint 0 is the root's global rotation
+        q_root' = q_root * A^-1
+        q_joint' = A * q_joint * A^-1
+        offset_joint' = A * offset_joint
+
+    joint_rotations: [T, J, 4], (w, x, y, z), with a global root at joint 0
     offsets:         [J, 3]
     """
-    import math
-
     turn = joint_rotations.new_tensor([math.cos(math.pi / 4), 0.0, math.sin(math.pi / 4), 0.0])
     turn_inverse = quat_conjugate(turn)
 
@@ -346,4 +439,6 @@ def zforward_to_xforward_body(joint_rotations: torch.Tensor, offsets: torch.Tens
     joint_rotations[:, 0] = quat_mul(joint_rotations[:, 0], turn_inverse)
     joint_rotations[:, 1:] = quat_mul(quat_mul(turn, joint_rotations[:, 1:]), turn_inverse)
 
-    return joint_rotations, quat_apply(turn.to(offsets.dtype).expand(*offsets.shape[:-1], 4), offsets)
+    return joint_rotations, quat_apply(
+        turn.to(offsets.dtype).expand(*offsets.shape[:-1], 4), offsets
+    )

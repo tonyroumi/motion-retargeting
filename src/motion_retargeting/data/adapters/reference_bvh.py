@@ -1,11 +1,11 @@
-"""Shared BVH conversion for the PAN reference datasets, not their network tensors."""
+"""Shared conversion of Y-up, centimeter BVHs to a fixed named joint topology."""
 
 from __future__ import annotations
 
 import math
+import warnings
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
-import warnings
 
 import torch
 
@@ -14,55 +14,65 @@ from motion_retargeting.data.representations.skeleton import SkeletonTopology
 from motion_retargeting.kinematics.forward import ForwardKinematics
 from motion_retargeting.kinematics.quaternions import quat_apply, quat_conjugate, quat_mul
 
-from .base import MotionSourceAdapter
 from .bandai import flatten_hierarchy, keyframe_positions, rest_offsets
+from .base import MotionSourceAdapter
 from .cmu import zforward_to_xforward_quaternion, zforward_to_xforward_vector
 from .utils import canonical_rest
 
 
 class ReferenceBVHAdapter(MotionSourceAdapter):
-    """Y-up, centimeter BVHs with a fixed named topology and noninteractive body labels.
+    """Load named BVH joints with local rotations and a world-relative root.
 
-    Keep joint-local rotations (world-relative at the root), all source frames and
-    the file's frame rate. Heading, resampling, velocities and windows belong to
-    MotionDatasetBuilder. Anonymous End Sites are not rotation-bearing joints.
+    root_rest makes an identity root upright with local +X forward.
+    zforward_world turns the source world from Z-forward to X-forward.
+    rest_bones and rest_branches define the canonical rest pose.
 
-    The builder reads heading from the root's local +X, so an identity root must be an
-    upright character whose +X stays horizontal. `root_rest` is the fixed rotation that
-    moves a file's root frame there; see `rebase_root`.
-
-    A file whose world has its characters facing +Z (`zforward_world`) is turned to face +X like the
-    other sources. With `rest_bones` and `rest_branches`, the skeleton is re-expressed in the canonical
-    rest pose; see `canonical_rest`.
+    Source frames are retained; resampling and heading removal belong to the builder.
     """
 
     joint_names: List[str]
-    body_names: Dict[int, List[str]]
     root_rest: Optional[Tuple[float, float, float, float]] = None
     zforward_world: bool = False
     rest_bones: Optional[Dict[str, Tuple[float, float, float]]] = None
     rest_branches: Optional[Dict[str, Tuple[str, str, str]]] = None
+    end_effectors = {
+        "head": "Head",
+        "left_hand": "LeftHand",
+        "right_hand": "RightHand",
+        "left_foot": "LeftFoot",
+        "right_foot": "RightFoot",
+    }
 
     def _files(self) -> List[Path]:
+        """Find BVHs, applying the optional training manifest by filename stem."""
         files = sorted(self.raw_dir.rglob("*.bvh"))
-        # The reference LAFAN/dog lists contain stems, one per line. Optional for
-        # small demos or trees already containing only the desired training clips.
         manifest = self.raw_dir / "train.txt"
         if manifest.exists():
-            wanted = {Path(line.strip()).stem for line in manifest.read_text().splitlines() if line.strip()}
+            wanted = {
+                Path(line.strip()).stem
+                for line in manifest.read_text().splitlines()
+                if line.strip()
+            }
             available = {path.stem for path in files}
             missing = wanted - available
             if missing:
                 raise FileNotFoundError(f"{manifest}: missing clips: {sorted(missing)}")
             files = [path for path in files if path.stem in wanted]
         else:
-            warnings.warn(f"{self.dataset_name}: no {manifest}; using every BVH, not the reference train split", stacklevel=2)
+            warnings.warn(
+                f"{self.dataset_name}: no {manifest}; using every BVH, not the reference train split",
+                stacklevel=2,
+            )
         return files
 
     def _extract(self) -> List[MotionData]:
         from tqdm import tqdm
 
-        return [self._read_clip(path) for path in tqdm(self._files(), desc=f"Extracting {self.dataset_name}")]
+        motions = [
+            (path, self._read_clip(path))
+            for path in tqdm(self._files(), desc=f"Extracting {self.dataset_name}")
+        ]
+        return [motion for path, motion in motions if self._keep(motion, path)]
 
     def _read_clip(self, path: Path) -> MotionData:
         import bvhio
@@ -70,28 +80,20 @@ class ReferenceBVHAdapter(MotionSourceAdapter):
         data = bvhio.readAsBvh(str(path))
         if data.FrameCount < 1 or not math.isfinite(data.FrameTime) or data.FrameTime <= 0:
             raise ValueError(f"{path}: expected frames and a positive finite Frame Time")
+
         joints, parents = flatten_hierarchy(data.Root)
         names = [joint.Name.rsplit(":", 1)[-1] for joint in joints]
-        if len(set(names)) != len(names):
-            raise ValueError(f"{path}: duplicate joint names after removing namespaces")
-        missing = set(self.joint_names) - set(names)
-        if missing:
-            raise ValueError(f"{path}: missing required joints: {sorted(missing)}")
+        _validate_joint_names(path, names, self.joint_names)
 
         offsets = rest_offsets(joints)
+        # bvhio composes intrinsic channel order and exposes (w, x, y, z).
         rotations = torch.tensor(
             [[list(pose.Rotation) for pose in joint.Keyframes] for joint in joints],
             dtype=torch.float32,
         ).transpose(0, 1)
-        # bvhio respects each joint's intrinsic CHANNELS order and iterates wxyz.
-        # Position channels replace OFFSET, as in the reference BVH readers; do
-        # not add the root OFFSET a second time (the demos have nonzero offsets).
+        # Position channels replace OFFSET; adding the root offset would count it twice.
         root_position = keyframe_positions(joints[0]) * 0.01
-        for joint in joints[1:]:
-            positions = keyframe_positions(joint)
-            rest = positions.new_tensor(list(joint.Offset))
-            if not torch.allclose(positions, rest.expand_as(positions), atol=1e-4, rtol=1e-5):
-                raise ValueError(f"{path}: non-root translation at {joint.Name} cannot use fixed offsets")
+        _validate_joint_positions(path, joints[1:])
         if not all(torch.isfinite(tensor).all() for tensor in (offsets, rotations, root_position)):
             raise ValueError(f"{path}: non-finite motion values")
 
@@ -109,33 +111,61 @@ class ReferenceBVHAdapter(MotionSourceAdapter):
                 parents, self.joint_names, offsets, rotations, self.rest_bones, self.rest_branches
             )
 
-        # A real heading axis stays horizontal; a file authored in another frame would feed
-        # the builder near-vertical noise here (crawling clips dip low, so this only warns).
-        facing = quat_apply(rotations[:, 0], rotations.new_tensor([1.0, 0.0, 0.0]).expand(rotations.shape[0], 3))
+        # Warn rather than reject: valid crawling motions can also have a vertical root.
+        facing = quat_apply(
+            rotations[:, 0],
+            rotations.new_tensor([1.0, 0.0, 0.0]).expand(rotations.shape[0], 3),
+        )
         if facing[:, [0, 2]].norm(dim=-1).median() < 0.5:
-            warnings.warn(f"{path}: root +X is mostly vertical, so the builder's heading is unreliable", stacklevel=2)
+            warnings.warn(
+                f"{path}: root +X is mostly vertical, so the builder's heading is unreliable",
+                stacklevel=2,
+            )
 
         if self._topology is None:
             self._topology = SkeletonTopology(
                 parents=torch.tensor(parents, dtype=torch.long),
                 joint_names=list(self.joint_names),
-                body_joints={key: [self.joint_names.index(name) for name in part]
-                             for key, part in self.body_names.items()},
             )
 
         return self._construct_motion(
-            parents, offsets, rotations, root_position,
-            float(round(1.0 / data.FrameTime)),  # FrameTime is rounded: 0.0333 or 0.033333 at 30 Hz
+            parents,
+            offsets,
+            rotations,
+            root_position,
+            float(round(1.0 / data.FrameTime)),  # BVH frame times are rounded decimals.
             list(self.joint_names),
         )
 
 
-def rebase_root(rotations, offsets, parents, rest):
-    """
-    Move the fixed rotation `rest` out of the root's frame and into its children, which
-    leaves every world joint position and every other joint's rotation unchanged:
+def _validate_joint_names(path, names, required) -> None:
+    """Require unique names after namespace removal and all requested joints."""
+    if len(set(names)) != len(names):
+        raise ValueError(f"{path}: duplicate joint names after removing namespaces")
+    missing = set(required) - set(names)
+    if missing:
+        raise ValueError(f"{path}: missing required joints: {sorted(missing)}")
 
-        q_root' = q_root * rest^-1,  q_child' = rest * q_child,  offset_child' = rest * offset_child
+
+def _validate_joint_positions(path, joints) -> None:
+    """Require non-root position channels to match their fixed rest offsets."""
+    for joint in joints:
+        positions = keyframe_positions(joint)
+        rest = positions.new_tensor(list(joint.Offset))
+        if not torch.allclose(positions, rest.expand_as(positions), atol=1e-4, rtol=1e-5):
+            raise ValueError(
+                f"{path}: non-root translation at {joint.Name} cannot use fixed offsets"
+            )
+
+
+def rebase_root(rotations, offsets, parents, rest):
+    """Move a fixed rotation out of the root and into its direct children.
+
+    World joint positions and non-root world rotations are unchanged:
+
+        q_root' = q_root * rest^-1
+        q_child' = rest * q_child
+        offset_child' = rest * offset_child
     """
     rotations = rotations.clone()
     offsets = offsets.clone()
@@ -150,12 +180,47 @@ def rebase_root(rotations, offsets, parents, rest):
 
 
 def select_joints(parents, offsets, rotations, root_position, selected, path):
-    """Prune details/re-root without turning joint rotations into edge rotations.
+    """Prune or re-root a skeleton while preserving its world motion.
 
-    Normal retained edges keep their exact local data. A reversed or collapsed
-    edge is representable only if its new parent-relative offset is constant;
-    reject moving offsets rather than silently changing the motion's FK.
+    selected must list retained joints with parents before children. Unchanged
+    edges keep their exact local data. Collapsed or reversed edges must have a
+    constant parent-relative offset; moving offsets raise ValueError.
     """
+    new_parents = _selected_parents(parents, selected, path)
+    new_offsets = offsets[selected].clone()
+    new_offsets[0] = 0
+    new_rotations = rotations[:, selected].clone()
+    changed_edges = [
+        i for i in range(1, len(selected)) if parents[selected[i]] != selected[new_parents[i]]
+    ]
+
+    if selected[0] != 0 or changed_edges:
+        # A zero root avoids mistaking float32 error at large translations for offset motion.
+        batched_offsets = offsets.expand(rotations.shape[0], -1, -1)
+        positions, global_rotations = ForwardKinematics(torch.tensor(parents), batched_offsets)(
+            rotations, torch.zeros_like(root_position)
+        )
+        root_position = root_position + positions[:, selected[0]]
+        new_rotations[:, 0] = global_rotations[:, selected[0]]
+
+        for i in changed_edges:
+            joint, parent = selected[i], selected[new_parents[i]]
+            inverse = quat_conjugate(global_rotations[:, parent])
+            local_offset = quat_apply(inverse, positions[:, joint] - positions[:, parent])
+            if not torch.allclose(
+                local_offset, local_offset[:1].expand_as(local_offset), atol=1e-5, rtol=1e-4
+            ):
+                raise ValueError(
+                    f"{path}: pruning/re-rooting joint {joint} would create a moving offset"
+                )
+            new_offsets[i] = local_offset[0]
+            new_rotations[:, i] = quat_mul(inverse, global_rotations[:, joint])
+
+    return new_parents, new_offsets, new_rotations, root_position
+
+
+def _selected_parents(parents, selected, path):
+    """Find retained parents by traversing the original tree from the selected root."""
     neighbors = [[] for _ in parents]
     for joint, parent in enumerate(parents[1:], 1):
         neighbors[parent].append(joint)
@@ -174,26 +239,4 @@ def select_joints(parents, offsets, rotations, root_position, selected, path):
     visit(selected[0], -1, -1)
     if any(parent < 0 or parent >= i for i, parent in enumerate(new_parents[1:], 1)):
         raise ValueError(f"{path}: selected joint order is not parent-before-child")
-
-    new_offsets = offsets[selected].clone()
-    new_offsets[0] = 0
-    new_rotations = rotations[:, selected].clone()
-    changed = [i for i in range(1, len(selected))
-               if parents[selected[i]] != selected[new_parents[i]]]
-    if selected[0] != 0 or changed:
-        # FK from a zero root: float32 error at large translations must not look like a moving offset.
-        batched_offsets = offsets.expand(rotations.shape[0], -1, -1)
-        positions, global_q = ForwardKinematics(torch.tensor(parents), batched_offsets)(
-            rotations, torch.zeros_like(root_position)
-        )
-        root_position = root_position + positions[:, selected[0]]
-        new_rotations[:, 0] = global_q[:, selected[0]]
-        for i in changed:
-            joint, parent = selected[i], selected[new_parents[i]]
-            inverse = quat_conjugate(global_q[:, parent])
-            local_offset = quat_apply(inverse, positions[:, joint] - positions[:, parent])
-            if not torch.allclose(local_offset, local_offset[:1].expand_as(local_offset), atol=1e-5, rtol=1e-4):
-                raise ValueError(f"{path}: pruning/re-rooting joint {joint} would create a moving offset")
-            new_offsets[i] = local_offset[0]
-            new_rotations[:, i] = quat_mul(inverse, global_q[:, joint])
-    return new_parents, new_offsets, new_rotations, root_position
+    return new_parents
