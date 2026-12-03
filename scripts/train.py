@@ -1,79 +1,57 @@
+"""
+Train the retargeter.
+
+    python scripts/train.py --config configs/retarget.yaml
+"""
+
 from __future__ import annotations
 
 import argparse
 
-import yaml
 import torch
+import yaml
 from torch.utils.data import DataLoader
 
-from motion_retargeting.methods.dmp.config import DMPConfig, DMPModelConfig, DomainSpec
-from motion_retargeting.methods.dmp.data import SkeletonBatchSampler, build_dmp_splits
-from motion_retargeting.methods.dmp.method import DMPMethod
-
+from motion_retargeting.method.retargeting import MethodConfig, RetargetingMethod
+from motion_retargeting.training.dataset import build_splits
+from motion_retargeting.training.sampler import SkeletonBatchSampler
 from motion_retargeting.training.trainer import Trainer, TrainerConfig
 
 
-parser = argparse.ArgumentParser()
+def main() -> None:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--config", type=str, default="configs/retarget.yaml")
+    parser.add_argument("--device", type=str, default=None, help="overrides the config's device")
+    parser.add_argument("--resume", type=str, default=None, help="checkpoint to resume from")
+    args = parser.parse_args()
 
-parser.add_argument(
-    "--config",
-    type=str,
-    default="configs/methods/dmp.yaml",
-)
-
-args = parser.parse_args()
-
-
-def main():
     with open(args.config, "r") as f:
         cfg = yaml.safe_load(f)
+    trainer_cfg = dict(cfg["trainer"])
+    batch_size = trainer_cfg.pop("batch_size")
+    num_workers = trainer_cfg.pop("num_workers", 0)
 
-    device = torch.device(cfg["device"])
+    torch.manual_seed(cfg.get("seed", 0))
 
-    trainer_cfg = cfg["trainer"]
+    train_dataset, val_dataset = build_splits(cfg["dataset"])
 
-    method_cfg = cfg.get("method") or {}
-    # DMP is the only method.
-    if method_cfg.get("name", "dmp") != "dmp":
-        raise ValueError(f"Unknown method '{method_cfg['name']}': DMP is the only method")
+    def loader(dataset, shuffle):
+        return DataLoader(
+            dataset,
+            batch_sampler=SkeletonBatchSampler(dataset, batch_size, shuffle=shuffle),
+            num_workers=num_workers,
+            pin_memory=True,
+        )
 
-    # One motion domain of every data source; each batch is of one skeleton topology.
-    train_dataset, val_dataset = build_dmp_splits(cfg["dataset"])
+    method = RetargetingMethod(MethodConfig.from_dict(cfg["method"]), device=args.device or cfg.get("device", "cuda"))
+    trainer = Trainer(method, loader(train_dataset, True), loader(val_dataset, False), TrainerConfig(**trainer_cfg))
+    if args.resume:
+        trainer.load_checkpoint(args.resume)
 
-    train_loader = DataLoader(
-        train_dataset,
-        batch_sampler=SkeletonBatchSampler(train_dataset, trainer_cfg["batch_size"], shuffle=True),
-        pin_memory=True,
-    )
-    val_loader = DataLoader(
-        val_dataset,
-        batch_sampler=SkeletonBatchSampler(val_dataset, trainer_cfg["batch_size"], shuffle=False),
-        pin_memory=True,
-    )
-
-    method = DMPMethod(
-        model_cfg=DMPModelConfig.from_dict(method_cfg.get("model") or {}),
-        domain_spec=DomainSpec.from_dataset(train_dataset),
-        learning_rate=trainer_cfg["learning_rate"],
-        device=device,
-        cfg=DMPConfig(**(method_cfg.get("params") or {})),
-    )
-
-    trainer = Trainer(
-        method=method,
-        train_loader=train_loader,
-        val_loader=val_loader,
-        cfg=TrainerConfig(
-            num_epochs=trainer_cfg["num_epochs"],
-            log_interval=trainer_cfg["log_interval"],
-            validation_interval=trainer_cfg["validation_interval"],
-            checkpoint_interval=trainer_cfg["checkpoint_interval"],
-            log_dir=trainer_cfg["log_dir"],
-            use_tensorboard=trainer_cfg["use_tensorboard"],
-            verbose=trainer_cfg["verbose"],
-            device=str(device),
-        ),
-    )
+    # The config this run actually used, with the command-line overrides applied, next to its logs and checkpoints.
+    run_cfg = dict(cfg, device=str(method.device), resume=args.resume)
+    with open(trainer.run_dir / "config.yaml", "w") as f:
+        yaml.safe_dump(run_cfg, f, sort_keys=False)
 
     trainer.train()
 
