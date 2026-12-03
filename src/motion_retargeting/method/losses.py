@@ -21,10 +21,11 @@ def reconstruction_loss(pred: Motion, target: Motion, skeleton: Skeleton) -> tor
 
 
 def end_effector_velocities(motion: Motion, skeleton: Skeleton) -> torch.Tensor:
-    """ [B, T - 1, len(TAGS), 3] velocities of the tagged joints, in body heights per frame (zero where untagged). """
-    positions = motion.positions(skeleton)  # [B, T, J, 3]
-    index = skeleton.end_effectors.clamp(min=0)[:, None, :, None].expand(-1, positions.shape[1], -1, 3)
-    tagged = positions.gather(2, index)
+    """
+    [B, T - 1, len(TAGS), 3] velocities of the tagged joints, in body heights per frame (an untagged slot holds the
+    root's, and is masked out by `shared_tags`). Forward kinematics runs for the tagged joints only.
+    """
+    tagged = motion.positions(skeleton, joints=skeleton.end_effectors.clamp(min=0))  # [B, T, len(TAGS), 3]
     return (tagged[:, 1:] - tagged[:, :-1]) / skeleton.height[:, None, None, None]
 
 
@@ -33,29 +34,40 @@ def shared_tags(source: Skeleton, target: Skeleton) -> torch.Tensor:
     return (source.end_effectors >= 0) & (target.end_effectors >= 0)
 
 
-def end_effector_loss(source_motion: Motion, source: Skeleton, target_motion: Motion, target: Skeleton) -> torch.Tensor:
-    """ Tagged joints present on both bodies move at the same height-normalised velocity. """
-    error = ((end_effector_velocities(source_motion, source) - end_effector_velocities(target_motion, target)) ** 2).sum(-1)
-    mask = shared_tags(source, target)[:, None].expand_as(error).to(error.dtype)
+def end_effector_loss(source_velocity: torch.Tensor, target_velocity: torch.Tensor, shared: torch.Tensor) -> torch.Tensor:
+    """
+    Tagged joints present on both bodies move at the same height-normalised velocity.
+
+    source_velocity, target_velocity: [B, T - 1, len(TAGS), 3], from `end_effector_velocities`
+    shared:                           [B, len(TAGS)], from `shared_tags`
+    """
+    error = ((source_velocity - target_velocity) ** 2).sum(-1)
+    mask = shared[:, None].expand_as(error).to(error.dtype)
     return (error * mask).sum() / mask.sum().clamp(min=1)
 
 
+# The contact tags as a slice of TAGS (a slice, not a list: indexing a CUDA tensor with a list copies the list to
+# the device first).
+_FEET = [TAGS.index(tag) for tag in CONTACT_TAGS]
+assert _FEET == list(range(_FEET[0], _FEET[-1] + 1)), "CONTACT_TAGS must be consecutive in TAGS"
+FEET = slice(_FEET[0], _FEET[-1] + 1)
+
+
 def contact_loss(
-    source_motion: Motion,
-    source: Skeleton,
-    target_motion: Motion,
-    target: Skeleton,
+    source_velocity: torch.Tensor,
+    target_velocity: torch.Tensor,
+    shared: torch.Tensor,
     threshold: float = 0.002,
 ) -> torch.Tensor:
     """
     Where a source foot is nearly still (speed under `threshold` heights per frame), penalise any movement of the
-    matching target foot. Contacts are read from the source, so this never pushes on the source.
+    matching target foot. Contacts are read from the source, so this never pushes on the source. Arguments as for
+    `end_effector_loss`.
     """
-    feet = [TAGS.index(tag) for tag in CONTACT_TAGS]
     with torch.no_grad():
-        planted = end_effector_velocities(source_motion, source)[:, :, feet].norm(dim=-1) < threshold  # [B, T - 1, F]
-        planted = planted & shared_tags(source, target)[:, None, feet]
-    speed = end_effector_velocities(target_motion, target)[:, :, feet].norm(dim=-1)
+        planted = source_velocity[:, :, FEET].norm(dim=-1) < threshold  # [B, T - 1, F]
+        planted = planted & shared[:, None, FEET]
+    speed = target_velocity[:, :, FEET].norm(dim=-1)
     return (planted * speed ** 2).sum() / planted.sum().clamp(min=1)
 
 

@@ -10,14 +10,49 @@ Rotation matrices, the 6D representation, local <-> world, and forward kinematic
 
   The root's local rotation is its world rotation.
 * Parents come before their children (parents[j] < j), root first, so every function walks the tree in order.
+* The 3x3 products here are written as broadcast multiply-and-sum, never `@`: they stay exact float32 when TF32
+  matmuls or bf16 autocast are switched on for the networks (contact detection compares position differences
+  against thresholds around 1e-3 body heights, about the size of a TF32 rounding error).
 """
 
 from __future__ import annotations
 
-from typing import Sequence
+from functools import lru_cache
+from typing import Optional, Sequence, Tuple
 
 import torch
 import torch.nn.functional as F
+
+
+def matmul3(A: torch.Tensor, B: torch.Tensor) -> torch.Tensor:
+    """ [..., 3, 3] @ [..., 3, 3], in plain float arithmetic (see the module notes). """
+    return (A[..., :, :, None] * B[..., None, :, :]).sum(-2)
+
+
+def matvec3(R: torch.Tensor, v: torch.Tensor) -> torch.Tensor:
+    """ [..., 3, 3] @ [..., 3], in plain float arithmetic. """
+    return (R * v[..., None, :]).sum(-1)
+
+
+@lru_cache(maxsize=None)
+def _tree(parents: Tuple[int, ...], device: torch.device) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """
+    Index tensors of one topology, built once per device (building them per call would copy host to device, and
+    a blocking copy waits for all queued GPU work):
+
+        parent_index [J]     each joint's parent, a root its own index
+        is_root      [J]     bool
+        chain        [J, J]  chain[j, k] = 1 where k lies on the path from j up to the root, j included, root excluded
+    """
+    J = len(parents)
+    chain = torch.zeros(J, J)
+    for j, p in enumerate(parents):
+        if p >= 0:
+            chain[j] = chain[p]
+            chain[j, j] = 1.0
+    parent_index = torch.tensor([j if p < 0 else p for j, p in enumerate(parents)], dtype=torch.long)
+    is_root = torch.tensor([p < 0 for p in parents])
+    return parent_index.to(device), is_root.to(device), chain.to(device)
 
 
 def quat_to_matrix(q: torch.Tensor) -> torch.Tensor:
@@ -51,19 +86,40 @@ def local_to_world(R_local: torch.Tensor, parents: Sequence[int]) -> torch.Tenso
     """ [..., J, 3, 3] local rotations -> [..., J, 3, 3] world rotations. """
     world = []
     for j, p in enumerate(parents):
-        world.append(R_local[..., j, :, :] if p < 0 else world[p] @ R_local[..., j, :, :])
+        world.append(R_local[..., j, :, :] if p < 0 else matmul3(world[p], R_local[..., j, :, :]))
     return torch.stack(world, dim=-3)
 
 
 def world_to_local(R_world: torch.Tensor, parents: Sequence[int]) -> torch.Tensor:
-    """ [..., J, 3, 3] world rotations -> [..., J, 3, 3] local rotations. Exact. """
-    local = []
-    for j, p in enumerate(parents):
-        if p < 0:
-            local.append(R_world[..., j, :, :])
-        else:
-            local.append(R_world[..., p, :, :].transpose(-1, -2) @ R_world[..., j, :, :])
-    return torch.stack(local, dim=-3)
+    """ [..., J, 3, 3] world rotations -> [..., J, 3, 3] local rotations. Exact; every joint at once. """
+    parent_index, is_root, _ = _tree(tuple(parents), R_world.device)
+    local = matmul3(R_world.index_select(-3, parent_index).transpose(-1, -2), R_world)
+    return torch.where(is_root[:, None, None], R_world, local)
+
+
+def joint_positions(
+    R_world: torch.Tensor,
+    offsets: torch.Tensor,
+    parents: Sequence[int],
+    root_position: torch.Tensor,
+    joints: Optional[torch.Tensor] = None,
+) -> torch.Tensor:
+    """
+    Joint positions from WORLD rotations. A joint sits at its parent's position plus its bone, rotated by the
+    parent's world rotation, p[j] = p[parent] + R_world[parent] @ offset[j]. Unrolled, p[j] is the root position
+    plus the rotated bones along j's chain, so with world rotations in hand there is no recursion left: every bone
+    at once, then one sum per joint over its chain.
+
+    R_world:       [B, T, J, 3, 3]
+    offsets:       [B, J, 3], rest-pose vectors from parent to joint
+    root_position: [B, T, 3]
+    joints:        optional [B, K] joint indices: only those joints' positions
+    returns:       [B, T, J, 3], or [B, T, K, 3] with `joints`
+    """
+    parent_index, _, chain = _tree(tuple(parents), R_world.device)
+    bones = matvec3(R_world.index_select(-3, parent_index), offsets[:, None])  # [B, T, J, 3]
+    weights = chain[None, None] if joints is None else chain[joints][:, None]   # [1 or B, 1, J or K, J]
+    return root_position[:, :, None] + (weights[..., None] * bones[:, :, None]).sum(-2)
 
 
 def forward_kinematics(
@@ -73,21 +129,11 @@ def forward_kinematics(
     root_position: torch.Tensor,
 ) -> torch.Tensor:
     """
-    Joint positions: a joint sits at its parent's position plus its bone, rotated by the parent's world rotation,
-
-        p[j] = p[parent] + R_world[parent] @ offset[j]
+    Joint positions from LOCAL rotations, [B, T, J, 3]; see `joint_positions`.
 
     R_local:       [B, T, J, 3, 3]
     offsets:       [B, J, 3], rest-pose vectors from parent to joint
     root_position: [B, T, 3]
     returns:       [B, T, J, 3]
     """
-    R_world = local_to_world(R_local, parents)
-    offsets = offsets[:, None, :, :, None]  # [B, 1, J, 3, 1]
-    positions = []
-    for j, p in enumerate(parents):
-        if p < 0:
-            positions.append(root_position)
-        else:
-            positions.append(positions[p] + (R_world[..., p, :, :] @ offsets[:, :, j]).squeeze(-1))
-    return torch.stack(positions, dim=-2)
+    return joint_positions(local_to_world(R_local, parents), offsets, parents, root_position)
