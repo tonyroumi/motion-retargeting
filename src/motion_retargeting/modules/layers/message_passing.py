@@ -23,6 +23,12 @@ class MessagePassingBlock(nn.Module):
     A row with no incoming edge gets g_i = 0.
 
     The edges are an argument of `forward`, so nothing about a graph is kept here.
+
+    φ, a and ψ read concatenations ([h_i, h_j, e_ij], [h_i, m_ij], [h_i, g_i]), but none is ever built: a linear
+    layer on a concatenation is the sum of its column blocks applied to each part, so each part goes through its
+    block where that is cheapest. Row parts once per row, then gathered onto the edges (N rows, not E ≈ 2N edges);
+    the edge part once per edge, not once per frame (it is static). Same function and same parameters as the
+    concatenated form, without the [B, T, E, 2C + D] tensors it held for the backward pass.
     """
 
     def __init__(
@@ -61,35 +67,63 @@ class MessagePassingBlock(nn.Module):
         Returns:    [B, T, N, C_out], and the attention weights α of every edge, [B, T, E]
         """
         B, T, N, C = x.shape
+        D = edge_attr.shape[-1]
 
         src, dst = edge_index.unbind(dim=1)
 
-        # Gather sender and receiver features.
-        x_src = x.gather(2, src[:, None, :, None].expand(-1, T, -1, C))
-        x_dst = x.gather(2, dst[:, None, :, None].expand(-1, T, -1, C))
+        phi_in, score_in, psi_in = first_layer(self.phi), first_layer(self.score), first_layer(self.psi)
+        phi_dst, phi_src, phi_edge = phi_in.weight.split([C, C, D], dim=1)
+        score_dst, score_msg = score_in.weight.split([C, score_in.in_features - C], dim=1)
+        psi_x, psi_agg = psi_in.weight.split([C, psi_in.in_features - C], dim=1)
 
-        # Broadcast static edge geometry across time.
-        e = edge_attr[:, None].expand(-1, T, -1, -1)
+        # Receiver-side parts of φ and a in one pass over the rows, sender-side part of φ in another; then onto edges.
+        receiver = gather_rows(nn.functional.linear(x, torch.cat([phi_dst, score_dst])), dst)  # [B, T, E, H_φ + H_a]
+        receiver_phi, receiver_score = receiver.split([phi_dst.shape[0], score_dst.shape[0]], dim=-1)
+        sender_phi = gather_rows(nn.functional.linear(x, phi_src), src)                      # [B, T, E, H_φ]
+
+        # Static edge geometry: its part of φ once per edge, broadcast across time.
+        edge_phi = nn.functional.linear(edge_attr, phi_edge, phi_in.bias)                   # [B, E, H_φ]
 
         # 1. Messages: one per edge.
-        messages = self.phi(torch.cat([x_dst, x_src, e], dim=-1))  # [B, T, E, C_out]
+        messages = after_first_layer(self.phi, receiver_phi + sender_phi + edge_phi[:, None])  # [B, T, E, C_out]
 
         # 2. Scores, softmax over each receiver's incoming edges.
-        scores = self.score(torch.cat([x_dst, messages], dim=-1)).squeeze(-1)  # [B, T, E]
+        score_pre = receiver_score + nn.functional.linear(messages, score_msg, score_in.bias)
+        scores = after_first_layer(self.score, score_pre).squeeze(-1)  # [B, T, E]
         alpha = scatter_softmax(scores, dst[:, None].expand(-1, T, -1), N)
 
         # 3. Weighted sum of messages at each receiver.
         C_out = messages.shape[-1]
-        aggregated = x.new_zeros(B, T, N, C_out).scatter_add_(
+        weighted = alpha.unsqueeze(-1) * messages
+        aggregated = weighted.new_zeros(B, T, N, C_out).scatter_add_(
             dim=2,
             index=dst[:, None, :, None].expand(-1, T, -1, C_out),
-            src=alpha.unsqueeze(-1) * messages,
+            src=weighted,
         )
 
         # 4. Update, then mix over time. Residuals keep the row's own information.
-        h = self.norm1(self.skip(x) + self.psi(torch.cat([x, aggregated], dim=-1)))
+        psi_pre = nn.functional.linear(x, psi_x, psi_in.bias) + nn.functional.linear(aggregated, psi_agg)
+        h = self.norm1(self.skip(x) + after_first_layer(self.psi, psi_pre))
         h = self.norm2(h + self.temporal(h))
         return h, alpha
+
+
+def first_layer(mlp: MLP) -> nn.Linear:
+    """ The linear layer an `MLP` applies to its input. """
+    return mlp.trunk[0] if len(mlp.trunk) > 0 else mlp.output_head
+
+
+def after_first_layer(mlp: MLP, pre: torch.Tensor) -> torch.Tensor:
+    """ The rest of `mlp`, from the output of its first linear layer `pre`: `mlp(x)` for pre = first_layer(mlp)(x). """
+    if len(mlp.trunk) == 0:
+        return pre
+    return mlp.output_head(mlp.trunk[1:](pre))
+
+
+def gather_rows(rows: torch.Tensor, index: torch.Tensor) -> torch.Tensor:
+    """ rows [B, T, N, H], index [B, E] -> [B, T, E, H], row index[b, e] of every frame. """
+    B, T, _, H = rows.shape
+    return rows.gather(2, index[:, None, :, None].expand(-1, T, -1, H))
 
 
 def scatter_softmax(scores: torch.Tensor, index: torch.Tensor, num_nodes: int) -> torch.Tensor:
@@ -101,6 +135,7 @@ def scatter_softmax(scores: torch.Tensor, index: torch.Tensor, num_nodes: int) -
     returns: [B, T, E]
     """
     B, T, _ = scores.shape
+    scores = scores.float()  # a no-op in float32; under bf16 autocast, keeps the exp and the sums in float32
 
     # Subtract every group's max for stability; it cancels in the ratio.
     group_max = scores.new_full((B, T, num_nodes), float("-inf")).scatter_reduce(

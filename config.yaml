@@ -43,6 +43,13 @@ method:
   # Heights per frame under which a source foot counts as planted
   contact_threshold: 0.002
 
+  # Speed switches (see PerformanceConfig in method/retargeting.py for measurements). Each changes floating-point
+  # results, so keep them fixed within a comparison. Kinematics and losses stay float32 regardless.
+  performance:
+    tf32: false     # TF32 tensor-core matmuls for the networks
+    bf16: false     # bf16 autocast for the networks
+    compile: false  # torch.compile the message passing blocks
+
 trainer:
   batch_size: 32
   num_workers: 4

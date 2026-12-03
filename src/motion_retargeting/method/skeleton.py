@@ -101,6 +101,7 @@ class Skeleton:
 
     @classmethod
     def from_batch(cls, batch: Dict[str, torch.Tensor]) -> "Skeleton":
+        """ `batch["parents"]` is best left on the host (see `RetargetingMethod.host_keys`): it is read as a list. """
         return cls(
             parents=batch["parents"][0].tolist(),
             offsets=batch["offsets"],

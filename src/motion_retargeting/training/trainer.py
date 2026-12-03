@@ -3,20 +3,22 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Dict, Iterator, Optional, Tuple
+from typing import Any, Dict, Iterator, Optional, Sequence, Tuple
 
 import torch
 from torch.utils.data import DataLoader
 
 from motion_retargeting.method.retargeting import RetargetingMethod
 
-from .logger import MetricLogger
+from .logger import MetricLogger, RunningMeans
 
 
 @dataclass
 class TrainerConfig:
     num_epochs: int = 100
 
+    # Every `log_interval` steps, the means of the training metrics over those steps go to TensorBoard and the
+    # console. (Metrics stay on the GPU in between: reading one back per step would stall the GPU's queue.)
     log_interval: int = 10
     validation_interval: int = 10
     checkpoint_interval: int = 10
@@ -53,10 +55,21 @@ class Trainer:
         self.checkpoint_dir.mkdir(parents=True)
 
         self.logger = MetricLogger(log_dir=self.run_dir, use_tensorboard=cfg.use_tensorboard, verbose=cfg.verbose)
+        self._interval = RunningMeans()  # the training metrics since the last log
 
     def pairs(self, loader: DataLoader) -> Iterator[Tuple[Dict[str, torch.Tensor], Dict[str, torch.Tensor]]]:
+        device, host_keys = self.method.device, self.method.host_keys
         for batch_a, batch_b in zip(loader, loader):
-            yield to_device(batch_a, self.method.device), to_device(batch_b, self.method.device)
+            yield to_device(batch_a, device, host_keys), to_device(batch_b, device, host_keys)
+
+    def _record(self, metrics: Dict[str, torch.Tensor]) -> None:
+        """ Accumulate one training step's metrics; every `log_interval` steps, write and show their means. """
+        self.logger.update(metrics)
+        self._interval.update(metrics)
+        if self.global_step % self.cfg.log_interval == 0:
+            means = self._interval.average()
+            self.logger.write(means, self.global_step)
+            self.logger.display(f"  step={self.global_step}", means)
 
     def train(self) -> None:
         for epoch in range(self.current_epoch, self.cfg.num_epochs):
@@ -66,10 +79,7 @@ class Trainer:
             for batch_a, batch_b in self.pairs(self.train_loader):
                 metrics = self.method.train_step(batch_a, batch_b)
                 self.global_step += 1
-                self.logger.update(metrics)
-                self.logger.write(metrics, self.global_step)
-                if self.global_step % self.cfg.log_interval == 0:
-                    self.logger.display(f"  step={self.global_step}", metrics)
+                self._record(metrics)
 
             self.logger.display(f"[Epoch {epoch + 1}/{self.cfg.num_epochs}]", self.logger.average())
 
@@ -102,5 +112,6 @@ class Trainer:
         self.global_step = checkpoint["global_step"]
 
 
-def to_device(batch: Dict[str, Any], device: torch.device) -> Dict[str, Any]:
-    return {key: value.to(device, non_blocking=True) for key, value in batch.items()}
+def to_device(batch: Dict[str, Any], device: torch.device, host_keys: Sequence[str] = ()) -> Dict[str, Any]:
+    """ Moves every entry of `batch` to `device`, except those in `host_keys`, which the method reads on the host. """
+    return {key: value if key in host_keys else value.to(device, non_blocking=True) for key, value in batch.items()}

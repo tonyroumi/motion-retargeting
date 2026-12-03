@@ -4,11 +4,45 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import torch
+
+
+class RunningMeans:
+    """
+    Per-key running means. Values may be floats or 0-dim tensors. Tensors are summed where they live, so a GPU
+    metric is never read back per step (each read waits for every queued kernel); `average` reads them all back
+    in one transfer.
+    """
+
+    def __init__(self):
+        self._sums: dict[str, float | torch.Tensor] = {}
+        self._counts: dict[str, int] = {}
+
+    def update(self, metrics: dict[str, float | torch.Tensor]) -> None:
+        """ Add one step's metrics to the running sums. """
+        for key, value in metrics.items():
+            if isinstance(value, torch.Tensor):
+                value = value.detach()
+            self._sums[key] = self._sums[key] + value if key in self._sums else value
+            self._counts[key] = self._counts.get(key, 0) + 1
+
+    def average(self) -> dict[str, float]:
+        """ Per-key mean of everything `update`d since the last call; then reset. """
+        totals = {key: total for key, total in self._sums.items() if not isinstance(total, torch.Tensor)}
+        tensor_keys = [key for key, total in self._sums.items() if isinstance(total, torch.Tensor)]
+        if tensor_keys:
+            values = torch.stack([self._sums[key].float().reshape(()) for key in tensor_keys]).tolist()
+            totals.update(zip(tensor_keys, values))
+        means = {key: float(totals[key]) / self._counts[key] for key in self._sums}
+        self._sums.clear()
+        self._counts.clear()
+        return means
+
 
 class MetricLogger:
     """
     Minimal metric logger:
-      - accumulation / averaging: `update` adds a step's metrics to running sums,
+      - accumulation / averaging: `update` adds a step's metrics (floats or 0-dim tensors) to running sums,
         `average` returns the per-key means since the last `average` and resets them
       - TensorBoard (on by default): every `write` is sent to a SummaryWriter
       - display: `display` prints a formatted metrics table, only when `verbose`
@@ -22,26 +56,20 @@ class MetricLogger:
     ):
         self.verbose = verbose
 
-        self._sums: dict[str, float] = {}
-        self._counts: dict[str, int] = {}
+        self._means = RunningMeans()
 
         self.writer = None
         if use_tensorboard:
             from torch.utils.tensorboard import SummaryWriter
             self.writer = SummaryWriter(log_dir=str(log_dir))
 
-    def update(self, metrics: dict[str, float]) -> None:
+    def update(self, metrics: dict[str, float | torch.Tensor]) -> None:
         """ Add one step's metrics to the running sums. """
-        for key, value in metrics.items():
-            self._sums[key] = self._sums.get(key, 0.0) + float(value)
-            self._counts[key] = self._counts.get(key, 0) + 1
+        self._means.update(metrics)
 
     def average(self) -> dict[str, float]:
         """ Per-key mean of everything `update`d since the last call; then reset. """
-        means = {key: total / self._counts[key] for key, total in self._sums.items()}
-        self._sums.clear()
-        self._counts.clear()
-        return means
+        return self._means.average()
 
     def write(self, metrics: dict[str, float], step: int) -> None:
         """ Send the metrics at `step` to TensorBoard, if enabled. """
