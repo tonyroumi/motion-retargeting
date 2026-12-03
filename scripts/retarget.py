@@ -158,7 +158,7 @@ def main() -> None:
     parser.add_argument("--checkpoint", required=True, help="a checkpoint of scripts/train.py")
     parser.add_argument("--source", required=True, help="the raw clip to retarget, under data/raw/<source>/")
     parser.add_argument("--target", required=True, help="a raw clip whose skeleton to retarget onto")
-    parser.add_argument("--config", default="configs/retarget.yaml", help="the config the checkpoint was trained with")
+    parser.add_argument("--config", default="config.yaml", help="the config the checkpoint was trained with")
     parser.add_argument("--output-dir", default="outputs/retarget")
     parser.add_argument("--start", type=int, default=0, help="first frame, at the config's target_fps")
     parser.add_argument("--frames", type=int, default=None, help="number of frames (default: to the end)")

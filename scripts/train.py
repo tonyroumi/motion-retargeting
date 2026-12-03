@@ -1,7 +1,7 @@
 """
 Train the retargeter.
 
-    python scripts/train.py --config configs/retarget.yaml
+    python scripts/train.py --config config.yaml
 """
 
 from __future__ import annotations
@@ -20,7 +20,7 @@ from motion_retargeting.training.trainer import Trainer, TrainerConfig
 
 def main() -> None:
     parser = argparse.ArgumentParser()
-    parser.add_argument("--config", type=str, default="configs/retarget.yaml")
+    parser.add_argument("--config", type=str, default="config.yaml")
     parser.add_argument("--device", type=str, default=None, help="overrides the config's device")
     parser.add_argument("--resume", type=str, default=None, help="checkpoint to resume from")
     args = parser.parse_args()
