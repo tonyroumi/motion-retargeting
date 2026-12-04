@@ -5,7 +5,6 @@ from typing import Any, Dict, Sequence, Tuple
 
 import torch
 
-from motion_retargeting.modules.layers.message_passing import MessagePassingBlock
 from motion_retargeting.modules.networks.discriminator import Discriminator
 
 from .losses import (
@@ -32,26 +31,6 @@ class LossWeights:
 
 
 @dataclass
-class PerformanceConfig:
-    """
-    Speed switches, all off by default. Each changes the floating-point results, so a run with one on is not
-    bit-comparable with a run without it. Kinematics and losses stay float32 whatever is switched on.
-
-    Measured on an RTX 4070 Ti SUPER, batch 32, against 123 ms/step with all off: compile 98 ms (float32 throughout;
-    tracks the uncompiled run within 0.02% over 300 steps), bf16 78 ms, bf16 + compile 56 ms (total loss ~2% off
-    the float32 run after 300 steps: compare before adopting), tf32 114 ms (nothing on top of bf16).
-    """
-    # TF32 tensor-core matmuls (10-bit mantissa) for the networks. Convolutions already run in TF32: that is
-    # PyTorch's default (torch.backends.cudnn.allow_tf32), untouched here.
-    tf32: bool = False
-    # bf16 autocast for the networks' forward passes; no loss scaling needed with bf16.
-    bf16: bool = False
-    # torch.compile every message passing block (in place: checkpoints keep their keys). The first steps of each
-    # new input shape compile, which takes a while.
-    compile: bool = False
-
-
-@dataclass
 class MethodConfig:
     model: Dict[str, Any] = field(default_factory=dict)          # Retargeter kwargs
     discriminator: Dict[str, Any] = field(default_factory=dict)  # Discriminator kwargs, besides its input widths
@@ -59,13 +38,11 @@ class MethodConfig:
     learning_rate: float = 2e-4
     betas: Sequence[float] = (0.9, 0.999)
     contact_threshold: float = 0.002  # heights per frame under which a source foot counts as planted
-    performance: PerformanceConfig = field(default_factory=PerformanceConfig)
 
     @classmethod
     def from_dict(cls, cfg: Dict[str, Any]) -> "MethodConfig":
         cfg = dict(cfg)
         cfg["weights"] = LossWeights(**cfg.get("weights", {}))
-        cfg["performance"] = PerformanceConfig(**(cfg.get("performance") or {}))
         return cls(**cfg)
 
 
@@ -81,25 +58,8 @@ class RetargetingMethod:
         self.generator = Retargeter(**cfg.model).to(self.device)
         self.discriminator = Discriminator(MOTION_FEAT_DIM, STRUCT_DIM, EDGE_DIM, **cfg.discriminator).to(self.device)
 
-        perf = cfg.performance
-        if perf.tf32:
-            torch.backends.cuda.matmul.allow_tf32 = True
-        if perf.compile:
-            # Symbolic shapes: batch size, joint and edge counts vary (topologies, partial batches, D's 2B), and with
-            # static shapes every new combination recompiles. Measured as fast as static shapes here. Past
-            # torch._dynamo's cache limit (8 per function by default) new variants would silently run uncompiled, and
-            # every topology x partial batch x train/eval mode still reaches 8, hence the higher limit.
-            torch._dynamo.config.cache_size_limit = max(torch._dynamo.config.cache_size_limit, 64)
-            for module in list(self.generator.modules()) + list(self.discriminator.modules()):
-                if isinstance(module, MessagePassingBlock):
-                    module.compile(dynamic=True)
-
         self.optimizer_g = torch.optim.Adam(self.generator.parameters(), lr=cfg.learning_rate, betas=tuple(cfg.betas))
         self.optimizer_d = torch.optim.Adam(self.discriminator.parameters(), lr=cfg.learning_rate, betas=tuple(cfg.betas))
-
-    def autocast(self) -> torch.autocast:
-        """ The networks' precision context: bf16 autocast when `performance.bf16`, else a no-op. """
-        return torch.autocast(self.device.type, dtype=torch.bfloat16, enabled=self.cfg.performance.bf16)
 
     def train(self) -> None:
         self.generator.train()
@@ -111,11 +71,9 @@ class RetargetingMethod:
 
     def score(self, motion: Motion, skeleton: Skeleton) -> torch.Tensor:
         """ D's realism logit of every clip, [B]. """
-        with self.autocast():
-            scores = self.discriminator(
-                motion_features(motion, skeleton), skeleton.structure, skeleton.edge_index, skeleton.edge_features
-            )
-        return scores.float()
+        return self.discriminator(
+            motion_features(motion, skeleton), skeleton.structure, skeleton.edge_index, skeleton.edge_features
+        )
 
     def score_real_fake(self, real: Motion, fake: Motion, skeleton: Skeleton) -> Tuple[torch.Tensor, torch.Tensor]:
         """
@@ -126,11 +84,9 @@ class RetargetingMethod:
             return torch.cat([x, x])
 
         features = torch.cat([motion_features(real, skeleton), motion_features(fake, skeleton)])
-        with self.autocast():
-            scores = self.discriminator(
-                features, twice(skeleton.structure), twice(skeleton.edge_index), twice(skeleton.edge_features)
-            )
-        scores = scores.float()
+        scores = self.discriminator(
+            features, twice(skeleton.structure), twice(skeleton.edge_index), twice(skeleton.edge_features)
+        )
         return scores[: len(scores) // 2], scores[len(scores) // 2:]
 
     def generator_losses(
@@ -141,13 +97,11 @@ class RetargetingMethod:
         motion_a, skel_a = Motion.from_batch(batch_a), Skeleton.from_batch(batch_a)
         motion_b, skel_b = Motion.from_batch(batch_b), Skeleton.from_batch(batch_b)
 
-        # The encoding of a's clips does not depend on the target, so both decodes share it. (The decoded motions
-        # come out float32 under autocast too: the retargeter casts before its kinematics.)
-        with self.autocast():
-            encoding_a = self.generator.encode(motion_a, skel_a)
-            out_aa = self.generator.decode(encoding_a, skel_a, skel_a)  # same body: must reproduce
-            out_ab = self.generator.decode(encoding_a, skel_a, skel_b)  # the actual retarget
-            out_aba = self.generator(out_ab.motion, skel_b, skel_a)     # and back again
+        # The encoding of a's clips does not depend on the target, so both decodes share it.
+        encoding_a = self.generator.encode(motion_a, skel_a)
+        out_aa = self.generator.decode(encoding_a, skel_a, skel_a)  # same body: must reproduce
+        out_ab = self.generator.decode(encoding_a, skel_a, skel_b)  # the actual retarget
+        out_aba = self.generator(out_ab.motion, skel_b, skel_a)     # and back again
 
         # Tagged-joint velocities, once per motion for both terms that read them; the source's is data.
         shared = shared_tags(skel_a, skel_b)

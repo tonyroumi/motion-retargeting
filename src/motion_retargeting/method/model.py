@@ -80,13 +80,12 @@ class Retargeter(nn.Module):
             torch.cat([z, encoding.global_token], dim=2), struct_src, struct_tgt, source.rest_position, target.rest_position
         )
 
-        # 3. Decode on the target graph; world rotations to local exactly, root velocity to the target's size. The
-        # kinematics always run in float32, also when the networks run under bf16 autocast.
+        # 3. Decode on the target graph; world rotations to local exactly, root velocity to the target's size.
         rotation, root_velocity, decoder_alphas = self.decoder(
             y, struct_tgt, target.edge_index, self.edges(target.edge_features)
         )
-        R_world = sixd_to_matrix(rotation.float())
+        R_world = sixd_to_matrix(rotation)
         R_local = world_to_local(R_world, target.parents)
-        root_velocity = root_velocity.float() * target.height[:, None, None]
+        root_velocity = root_velocity * target.height[:, None, None]
 
         return RetargetOutput(Motion(R_local, root_velocity, R_world), R_world, A, encoding.alphas, decoder_alphas, z)
