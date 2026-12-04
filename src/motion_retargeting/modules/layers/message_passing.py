@@ -135,7 +135,6 @@ def scatter_softmax(scores: torch.Tensor, index: torch.Tensor, num_nodes: int) -
     returns: [B, T, E]
     """
     B, T, _ = scores.shape
-    scores = scores.float()  # a no-op in float32; under bf16 autocast, keeps the exp and the sums in float32
 
     # Subtract every group's max for stability; it cancels in the ratio.
     group_max = scores.new_full((B, T, num_nodes), float("-inf")).scatter_reduce(
